@@ -876,7 +876,7 @@ run_test("filtered_users", () => {
     filtered_people = people.filter_people_by_search_terms(users, "nöôáàh Ëme");
     assert.equal(filtered_people.size, 1);
     assert.ok(filtered_people.has(noah.user_id));
-    
+
     // Test unspaced scripts (Han) and full-width space normalization
     filtered_people = people.filter_people_by_search_terms(users, "田中太郎");
     assert.equal(filtered_people.size, 1);

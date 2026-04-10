@@ -152,6 +152,15 @@ const inactive = make_stream({
     folder_id: expect_demoted_folder.id,
 });
 
+const han_stream = make_stream({
+    subscribed: true,
+    name: "デザイン　共有",
+    stream_id: 12,
+    pin_to_top: false,
+    is_recently_active: true,
+    is_muted: false,
+});
+
 channel_folders.initialize({
     channel_folders: [frontend_folder, backend_folder, expect_demoted_folder],
 });
@@ -168,6 +177,7 @@ function add_all_subs() {
     stream_data.add_sub_for_tests(archived);
     stream_data.add_sub_for_tests(muted);
     stream_data.add_sub_for_tests(inactive);
+    stream_data.add_sub_for_tests(han_stream);
 }
 
 function sort_groups(query) {
@@ -222,6 +232,7 @@ test("basics", ({override}) => {
         clarinet.stream_id,
         fast_tortoise.stream_id,
         stream_hyphen_underscore_slash_colon.stream_id,
+        han_stream.stream_id,
     ]);
     assert.deepEqual(normal.muted_streams, [muted.stream_id, muted_active.stream_id]);
     assert.deepEqual(normal.inactive_streams, [inactive.stream_id, pneumonia.stream_id]);
@@ -232,6 +243,7 @@ test("basics", ({override}) => {
         clarinet.stream_id,
         fast_tortoise.stream_id,
         stream_hyphen_underscore_slash_colon.stream_id,
+        han_stream.stream_id,
         muted.stream_id,
         muted_active.stream_id,
         inactive.stream_id,
@@ -326,6 +338,31 @@ test("basics", ({override}) => {
     ]);
     assert.deepEqual(sorted_sections[1].inactive_streams, []);
 
+    // Test searching unspaced scripts (Han) and full-width space normalization
+    sorted_sections = sort_groups("デザイン共有").sections;
+    assert.deepEqual(sorted_sections.length, 2);
+    assert.deepEqual(sorted_sections[0].default_visible_streams, []);
+    assert.deepEqual(sorted_sections[0].inactive_streams, []);
+    assert.deepEqual(sorted_sections[1].id, "normal-streams");
+    assert.deepEqual(sorted_sections[1].default_visible_streams, [han_stream.stream_id]);
+    assert.deepEqual(sorted_sections[1].inactive_streams, []);
+
+    sorted_sections = sort_groups("デザイン　共有").sections;
+    assert.deepEqual(sorted_sections.length, 2);
+    assert.deepEqual(sorted_sections[0].default_visible_streams, []);
+    assert.deepEqual(sorted_sections[0].inactive_streams, []);
+    assert.deepEqual(sorted_sections[1].id, "normal-streams");
+    assert.deepEqual(sorted_sections[1].default_visible_streams, [han_stream.stream_id]);
+    assert.deepEqual(sorted_sections[1].inactive_streams, []);
+
+    sorted_sections = sort_groups("有").sections;
+    assert.deepEqual(sorted_sections.length, 2);
+    assert.deepEqual(sorted_sections[0].default_visible_streams, []);
+    assert.deepEqual(sorted_sections[0].inactive_streams, []);
+    assert.deepEqual(sorted_sections[1].id, "normal-streams");
+    assert.deepEqual(sorted_sections[1].default_visible_streams, [han_stream.stream_id]);
+    assert.deepEqual(sorted_sections[1].inactive_streams, []);
+
     // Only show pinned channels
     sorted_sections = sort_groups("pinned").sections;
     assert.deepEqual(sorted_sections.length, 2);
@@ -364,7 +401,10 @@ test("basics", ({override}) => {
     assert.deepEqual(sorted_sections[2].default_visible_streams, [fast_tortoise.stream_id]);
     assert.deepEqual(sorted_sections[2].muted_streams, [muted_active.stream_id]);
     assert.deepEqual(sorted_sections[2].inactive_streams, [pneumonia.stream_id]);
-    assert.deepEqual(sorted_sections[3].default_visible_streams, [clarinet.stream_id]);
+    assert.deepEqual(sorted_sections[3].default_visible_streams, [
+        clarinet.stream_id,
+        han_stream.stream_id,
+    ]);
     assert.deepEqual(sorted_sections[3].muted_streams, []);
     assert.deepEqual(sorted_sections[3].inactive_streams, []);
     assert.deepEqual(sorted_sections[4].default_visible_streams, []);
@@ -390,7 +430,10 @@ test("basics", ({override}) => {
     assert.deepEqual(sorted_sections[0].default_visible_streams, []);
     assert.deepEqual(sorted_sections[0].inactive_streams, []);
     assert.deepEqual(sorted_sections[1].section_title, "translated: OTHER");
-    assert.deepEqual(sorted_sections[1].default_visible_streams, [clarinet.stream_id]);
+    assert.deepEqual(sorted_sections[1].default_visible_streams, [
+        clarinet.stream_id,
+        han_stream.stream_id,
+    ]);
     assert.deepEqual(sorted_sections[1].muted_streams, []);
     assert.deepEqual(sorted_sections[1].inactive_streams, []);
 });
@@ -469,7 +512,7 @@ test("current_section_id_for_stream", ({override}) => {
             inactive_streams: [],
             muted_streams: [],
             section_title: "translated: OTHER",
-            default_visible_streams: [4],
+            default_visible_streams: [4, 12],
         },
         {
             folder_id: 3,
