@@ -196,13 +196,21 @@ export function get_actions_popover_content_context(message_id: number): ActionP
         stream_id = message.stream_id;
     }
 
+    const $message_row = message_lists.current.get_row(message_id);
+    const is_message_condensed = $message_row.find(".message_content").hasClass("condensed");
+
+    function show_collapse_uncollapse_actions(): boolean {
+        assert(message !== undefined);
+        return !message.locally_echoed && !message.is_me_message && not_spectator;
+    }
+
     // Disabling this for /me messages is a temporary workaround
     // for the fact that we don't have a styling for how that
     // should look.  See also condense.js.
     const should_display_collapse =
-        !message.locally_echoed && !message.is_me_message && !message.collapsed && not_spectator;
+        show_collapse_uncollapse_actions() && !message.collapsed && !is_message_condensed;
     const should_display_uncollapse =
-        !message.locally_echoed && !message.is_me_message && message.collapsed;
+        show_collapse_uncollapse_actions() && (message.collapsed || is_message_condensed);
 
     const should_display_quote_message = not_spectator;
 
