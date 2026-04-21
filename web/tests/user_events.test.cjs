@@ -440,6 +440,7 @@ run_test("initialize registers users_fetched callback", ({override}) => {
     buddy_data.insert_or_move = (user_ids) => {
         buddy_list_user_ids = user_ids;
     };
+    override(compose_pm_pill, "update_placeholder_user_pill", noop);
 
     const isaac = make_user({
         email: "isaac@example.com",
