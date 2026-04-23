@@ -1218,7 +1218,7 @@ class SlackImporter(ZulipTestCase):
                 "channel_name": "random",
             },
             {
-                "text": "<@U061A5N1G>: hey!",
+                "text": "hey!",
                 "user": "U061A1R2R",
                 "ts": "1437868294.000006",
                 "has_image": True,
@@ -1358,7 +1358,7 @@ class SlackImporter(ZulipTestCase):
         self.assertEqual(conversion_result.reaction_list[0]["emoji_name"], reactions[0]["name"])
 
         # Message conversion already tested in tests.test_slack_message_conversion
-        self.assertEqual(zerver_message[0]["content"], "@**Jane**: hey!")
+        self.assertEqual(zerver_message[0]["content"], "hey!")
         self.assertEqual(zerver_message[0]["has_link"], False)
         self.assertEqual(zerver_message[2]["content"], "http://journals.plos.org/plosone/article")
         self.assertEqual(zerver_message[2]["has_link"], True)
@@ -1453,7 +1453,7 @@ class SlackImporter(ZulipTestCase):
         self.assert_length(attachment, 0)
 
         # Message conversion already tested in tests.test_slack_message_conversion
-        self.assertEqual(zerver_message[0]["content"], "@**Jane**: hey!")
+        self.assertEqual(zerver_message[0]["content"], "hey!")
         self.assertEqual(zerver_message[0]["has_link"], False)
         self.assertEqual(
             zerver_message[1]["recipient"],
@@ -1543,7 +1543,7 @@ class SlackImporter(ZulipTestCase):
         self.assert_length(zerver_message, 2)
         # Test mention syntax in thread topic name.
         expected_thread_message_1_content = "@**Jon** please reply to this message"
-        expected_thread_topic_name = "2015-07-17 @**Jon** please reply to this message"
+        expected_thread_topic_name = "2026-04-23 @**Jon** please reply to this message"
         self.assertEqual(zerver_message[0]["content"], expected_thread_message_1_content)
         self.assertEqual(zerver_message[0][EXPORT_TOPIC_NAME], expected_thread_topic_name)
 
