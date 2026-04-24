@@ -12,6 +12,7 @@ from typing import Any, Concatenate, TypeAlias
 from urllib.parse import parse_qs, urlsplit
 
 import responses
+from django.db.models import Q
 from django.utils.timezone import now as timezone_now
 from django_stubs_ext import QuerySetAny
 from requests import PreparedRequest
@@ -19,7 +20,8 @@ from typing_extensions import ParamSpec
 
 from zerver.data_import.import_util import AttachmentRecordData, convert_html_to_text, get_data_file
 from zerver.data_import.microsoft_teams import (
-    HOSTED_CONTENT_GRAPH_API_URL_REGEX,
+    CHANNELS_HOSTED_CONTENT_GRAPH_API_URL_REGEX,
+    CHATS_HOSTED_CONTENT_GRAPH_API_URL_REGEX,
     MICROSOFT_GRAPH_API_URL,
     ChannelMetadata,
     MicrosoftTeamsFieldsT,
@@ -44,12 +46,15 @@ from zerver.lib.test_classes import ZulipTestCase
 from zerver.lib.test_helpers import read_test_image_file
 from zerver.lib.thumbnail import THUMBNAIL_ACCEPT_IMAGE_TYPES
 from zerver.lib.topic import messages_for_topic
-from zerver.models.messages import Attachment, Message
+from zerver.lib.upload import sanitize_name
+from zerver.models.messages import Attachment, Message, UserMessage
 from zerver.models.realms import Realm, get_realm
+from zerver.models.recipients import Recipient
 from zerver.models.streams import Stream, Subscription
 from zerver.models.users import UserProfile, get_system_bot
 from zerver.tests.test_import_export import make_export_output_dir
 from zproject import settings
+from django.conf import settings
 
 ParamT = ParamSpec("ParamT")
 
@@ -99,6 +104,32 @@ class ImportableMessageResult:
     importable_sender_messages_map: dict[str, list[float]]
 
 
+
+
+def graph_api_list_chat_members(request: PreparedRequest) -> ResponseTuple:
+    assert request.url is not None
+    parsed = urlsplit(request.url)
+
+    # API path: /v1.0/chats/{chat_id}/members
+    chat_id = parsed.path.split("/chats/")[1].split("/members")[0]
+    test_class = ZulipTestCase()
+    fixture_filename = sanitize_name(f"{chat_id}.json")
+    try:
+        body = test_class.fixture_data(
+            fixture_filename,
+            "microsoft_graph_api_response_fixtures/list_chat_members",
+        )
+    except FileNotFoundError:  # nocoverage
+        raise AssertionError(
+            f"""
+Missing API response fixture for a direct message group.
+API url: {request.url}
+Add the fixture response with this file name:
+../microsoft_graph_api_response_fixtures/list_chat_members/{fixture_filename}
+"""
+        )
+    headers = {"Content-Type": "application/json"}
+    return 200, headers, body
 
 
 def mock_microsoft_graph_api_calls(
@@ -162,10 +193,22 @@ def mock_microsoft_graph_api_calls(
         )
         responses.add(
             responses.GET,
-            re.compile(HOSTED_CONTENT_GRAPH_API_URL_REGEX),
+            re.compile(CHANNELS_HOSTED_CONTENT_GRAPH_API_URL_REGEX),
             body=read_test_image_file("img.png"),
             content_type="image/png",
             status=200,
+        )
+        responses.add(
+            responses.GET,
+            re.compile(CHATS_HOSTED_CONTENT_GRAPH_API_URL_REGEX),
+            body=read_test_image_file("img.png"),
+            content_type="image/png",
+            status=200,
+        )
+        responses.add_callback(
+            responses.GET,
+            re.compile(r"https://graph\.microsoft\.com/v1\.0/chats/[^/]+/members"),
+            callback=graph_api_list_chat_members,
         )
         test_func(self, *args, **kwargs)
 
@@ -251,6 +294,28 @@ class MicrosoftTeamsImportTestCase(ZulipTestCase):
             )
         return microsoft_teams_channel_metadata
 
+    def get_all_user_dm(self, microsoft_user_id: str) -> list[MicrosoftTeamsFieldsT]:
+        return json.loads(
+            self.fixture_data(
+                f"messages_{microsoft_user_id}.json",
+                f"microsoft_teams_fixtures/TeamsData_ZulipChat/users/{microsoft_user_id}",
+            )
+        )
+
+    def get_all_exported_direct_messages(self) -> list[MicrosoftTeamsFieldsT]:
+        all_microsoft_teams_user_ids = []
+        user_data_dir = self.fixture_file_name(
+            "", "microsoft_teams_fixtures/TeamsData_ZulipChat/users"
+        )
+        for f in os.listdir(user_data_dir):
+            path = os.path.join(user_data_dir, f)
+            if os.path.isdir(path):
+                all_microsoft_teams_user_ids.append(f)
+        all_dms = []
+        for user_id in all_microsoft_teams_user_ids:
+            all_dms += self.get_all_user_dm(user_id)
+        return all_dms
+
 
 class MicrosoftTeamsImporterIntegrationTest(MicrosoftTeamsImportTestCase):
     def convert_microsoft_teams_export_fixture(self, fixture_folder: str) -> None:
@@ -335,12 +400,17 @@ class MicrosoftTeamsImporterIntegrationTest(MicrosoftTeamsImportTestCase):
         imported_message_datetimes: list[float] = []
         imported_sender_messages_map: dict[str, list[float]] = defaultdict(list)
         last_date_sent: float = float("-inf")
+        last_recipient_type_id: int | None = None
         for imported_message in imported_messages:
             message_date_sent = imported_message.date_sent.timestamp()
 
-            # Imported messages are sorted chronologically.
-            self.assertLessEqual(last_date_sent, message_date_sent)
+            # Check imported messages are sorted chronologically if they're in the
+            # same group/channel, there are some inconsistencies since sorting is
+            # done per message file rather than globally.
+            if imported_message.recipient.type_id == last_recipient_type_id:
+                self.assertLessEqual(last_date_sent, message_date_sent)
             last_date_sent = message_date_sent
+            last_recipient_type_id = imported_message.recipient.type_id
 
             self.assertIsNotNone(imported_message.content)
             self.assertIsNotNone(imported_message.rendered_content)
@@ -361,6 +431,12 @@ class MicrosoftTeamsImporterIntegrationTest(MicrosoftTeamsImportTestCase):
             self.assertListEqual(
                 sorted(importable_message_datetimes),
                 sorted(imported_sender_messages_map[sender_email]),
+            )
+
+        for message in imported_messages:
+            self.assertTrue(
+                UserMessage.objects.filter(message_id=message.id).exists(),
+                f"Missing UserMessage rows for message {message.id}",
             )
 
     def test_imported_users(self) -> None:
@@ -529,6 +605,33 @@ class MicrosoftTeamsImporterIntegrationTest(MicrosoftTeamsImportTestCase):
                 ).values_list("id", flat=True)
             ),
         )
+
+    def test_imported_direct_messages(self) -> None:
+        self.do_import_realm_fixture()
+        test_realm = get_realm(self.test_realm_subdomain)
+
+        added_dms = []
+        exported_dm_data = []
+        # There are multiple copies of the same DM because every recipient has their own copy.
+        for dm in self.get_all_exported_direct_messages():
+            message_id = dm["Id"]
+            if message_id not in added_dms:
+                exported_dm_data.append(dm)
+                added_dms.append(message_id)
+
+        importable_dm_data = self.filter_and_collect_importable_messages(exported_dm_data)
+        imported_dm_messages = (
+            Message.objects.filter(
+                Q(sender__is_bot=False) | Q(sender__bot_type=UserProfile.DEFAULT_BOT),
+                realm=test_realm,
+            )
+            .exclude(
+                Q(recipient__type=Recipient.STREAM) | Q(sender__email__in=settings.CROSS_REALM_BOT_EMAILS)
+            )
+            .order_by("id")
+        )
+        self.assertTrue(imported_dm_messages.exists())
+        self.assert_imported_messages_match_exported(importable_dm_data, imported_dm_messages)
 
 
 class MicrosoftTeamsImporterUnitTest(MicrosoftTeamsImportTestCase):
@@ -745,7 +848,15 @@ class MicrosoftTeamsImporterUnitTest(MicrosoftTeamsImportTestCase):
     def test_process_hosted_content_attachments(self) -> None:
         responses.add(
             responses.GET,
-            re.compile(HOSTED_CONTENT_GRAPH_API_URL_REGEX),
+            re.compile(CHANNELS_HOSTED_CONTENT_GRAPH_API_URL_REGEX),
+            body=read_test_image_file("img.png"),
+            content_type="image/png",
+            status=200,
+        )
+
+        responses.add(
+            responses.GET,
+            re.compile(CHATS_HOSTED_CONTENT_GRAPH_API_URL_REGEX),
             body=read_test_image_file("img.png"),
             content_type="image/png",
             status=200,
@@ -859,9 +970,19 @@ class MicrosoftTeamsImporterUnitTest(MicrosoftTeamsImportTestCase):
                 content=(
                     "DM ![image](https://graph.microsoft.com/v1.0/chats/{chat-id}/messages/{message-id}/hostedContents/{hosted-content-id}/$value)"
                 ),
-                hosted_content_count=0,
+                hosted_content_count=1,
                 is_direct_message_type=True,
                 test_name="DM hosted content",
+            ),
+            MessageFixture(
+                content=(
+                    "DM ![image](https://graph.microsoft.com/v1.0/chats/{chat-id}/messages/{message-id}/hostedContents/{hosted-content-id}/$value)"
+                    "MS Sharepoint attachment URL [image](https://zulipchat.sharepoint.com/sites/Community/Shared Documents/General/wp12245700.jpg)"
+                    "Normal text and an ![image](https://graph.microsoft.com/v1.0/teams/1d513e46-d8cd-41db-b84f-381fe5730794/channels/19:f0088fc2bb264dfe9a7a7924a23c7252@thread.tacv2/messages/1755002994809/hostedContents/aWQ9eF8wLXd1cy1kNi0zZDZkYmNiODA0OGFhODhmMWMxY2Q1N2ZhYWIzYzRhZCx0eXBlPTEsdXJsPWh0dHBzOi8vdXMtYXBpLmFzbS5za3lwZS5jb20vdjEvb2JqZWN0cy8wLXd1cy1kNi0zZDZkYmNiODA0OGFhODhmMWMxY2Q1N2ZhYWIzYzRhZC92aWV3cy9pbWdv/$value)"
+                ),
+                hosted_content_count=1,
+                is_direct_message_type=True,
+                test_name="DM hosted content 2",
             ),
         ]
         output_dir = tempfile.mkdtemp()
