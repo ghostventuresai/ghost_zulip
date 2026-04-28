@@ -23,8 +23,9 @@ export function rerender_messages_view_by_message_ids(message_ids: number[]): vo
 }
 
 function rerender_messages_view_for_user(user_id: number): void {
+    // Includes DMs they participate in, so the recipient bar rebuilds.
     for (const list of message_lists.all_rendered_message_lists()) {
-        const messages = list.data.get_messages_sent_by_user(user_id);
+        const messages = list.data.get_messages_involving_user(user_id);
         if (messages.length === 0) {
             continue;
         }
