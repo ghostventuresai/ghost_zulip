@@ -11,6 +11,7 @@ import * as blueslip from "./blueslip.ts";
 import * as bot_data from "./bot_data.ts";
 import {buddy_list} from "./buddy_list.ts";
 import * as compose_pm_pill from "./compose_pm_pill.ts";
+import * as compose_recipient from "./compose_recipient.ts";
 import * as message_live_update from "./message_live_update.ts";
 import * as message_view_header from "./message_view_header.ts";
 import * as navbar_alerts from "./navbar_alerts.ts";
@@ -109,6 +110,7 @@ export const update_person = function update(event: UserUpdate): void {
         if (message_view_header.is_visible()) {
             message_view_header.render_title_area();
         }
+        compose_recipient.update_user_name_in_compose(event.user_id, event.full_name);
         user_profile.update_profile_modal_ui(user, event);
         if (people.is_my_user_id(event.user_id)) {
             current_user.full_name = event.full_name;

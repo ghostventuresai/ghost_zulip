@@ -47,6 +47,9 @@ const buddy_list = mock_esm("../src/buddy_list", {
 const compose_pm_pill = mock_esm("../src/compose_pm_pill", {
     update_user_pill_active_status() {},
 });
+mock_esm("../src/compose_recipient", {
+    update_user_name_in_compose() {},
+});
 const message_view_header = mock_esm("../src/message_view_header", {
     is_visible: () => true,
     render_title_area() {},
