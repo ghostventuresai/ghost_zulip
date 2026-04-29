@@ -47,6 +47,10 @@ const buddy_list = mock_esm("../src/buddy_list", {
 const compose_pm_pill = mock_esm("../src/compose_pm_pill", {
     update_user_pill_active_status() {},
 });
+const message_view_header = mock_esm("../src/message_view_header", {
+    is_visible: () => true,
+    render_title_area() {},
+});
 const pm_list = mock_esm("../src/pm_list", {
     update_private_messages() {},
 });
@@ -173,12 +177,18 @@ run_test("updates", ({override}) => {
         full_name = full_name_arg;
     };
 
+    let render_title_area_called = false;
+    message_view_header.render_title_area = () => {
+        render_title_area_called = true;
+    };
+
     user_events.update_person({user_id: isaac.user_id, full_name: "Sir Isaac"});
     person = people.get_by_email(isaac.email);
     assert.equal(person.full_name, "Sir Isaac");
     assert.equal(person.is_admin, true);
     assert.equal(user_id, isaac.user_id);
     assert.equal(full_name, "Sir Isaac");
+    assert.ok(render_title_area_called);
 
     user_events.update_person({
         user_id: me.user_id,

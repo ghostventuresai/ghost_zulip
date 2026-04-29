@@ -63,6 +63,10 @@ const pm_list = mock_esm("../src/pm_list");
 const settings_bots = mock_esm("../src/settings_bots");
 const settings_users = mock_esm("../src/settings_users");
 const user_profile = mock_esm("../src/user_profile");
+mock_esm("../src/message_view_header", {
+    is_visible: () => true,
+    render_title_area() {},
+});
 
 // Use real versions of these modules.
 const bot_data = zrequire("bot_data");
