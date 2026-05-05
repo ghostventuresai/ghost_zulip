@@ -498,11 +498,6 @@ const get_user_matches_with_quality = <UserType extends UserOrMentionPillData | 
     worst_users: () => UserType[];
 } => {
     const users_name_results = typeahead.triage_raw(query, users, (p) => p.user.full_name);
-    const users_name_good_matches = [
-        ...users_name_results.exact_matches,
-        ...users_name_results.begins_with_case_sensitive_matches,
-        ...users_name_results.begins_with_case_insensitive_matches,
-    ];
     const users_name_okay_matches = [...users_name_results.word_boundary_matches];
 
     const email_results = typeahead.triage_raw(
@@ -512,19 +507,49 @@ const get_user_matches_with_quality = <UserType extends UserOrMentionPillData | 
     );
     const email_good_matches = [
         ...email_results.exact_matches,
+        ...email_results.diacritic_prefix_matches,
         ...email_results.begins_with_case_sensitive_matches,
         ...email_results.begins_with_case_insensitive_matches,
     ];
     const email_okay_matches = [...email_results.word_boundary_matches];
-    const best_users = (): UserType[] => [
-        ...sort_relevance(users_name_good_matches),
-        ...sort_relevance(users_name_okay_matches),
-    ];
+
+    const {query_has_diacritics} = users_name_results;
+
+    const best_users = (): UserType[] => {
+        if (query_has_diacritics) {
+            // Keep diacritic matches ranked above normalized fallbacks
+            // regardless of recency.
+            return [
+                ...sort_relevance([
+                    ...users_name_results.exact_matches,
+                    ...users_name_results.diacritic_prefix_matches,
+                ]),
+                ...sort_relevance([
+                    ...users_name_results.begins_with_case_sensitive_matches,
+                    ...users_name_results.begins_with_case_insensitive_matches,
+                ]),
+                ...sort_relevance(users_name_okay_matches),
+            ];
+        }
+
+        const users_name_good_matches = [
+            ...users_name_results.exact_matches,
+            ...users_name_results.begins_with_case_sensitive_matches,
+            ...users_name_results.begins_with_case_insensitive_matches,
+        ];
+        return [
+            ...sort_relevance(users_name_good_matches),
+            ...sort_relevance(users_name_okay_matches),
+        ];
+    };
+
     const ok_users = (): UserType[] => [
         ...sort_relevance(email_good_matches),
         ...sort_relevance(email_okay_matches),
     ];
+
     const worst_users = (): UserType[] => sort_relevance(email_results.no_matches);
+
     return {best_users, ok_users, worst_users};
 };
 
@@ -809,6 +834,10 @@ export const sort_users_and_groups_options = ({
     ]);
 
     const prefix_matches = sort_items([
+        // Groups are excluded from diacritic_prefix_matches because group
+        // names virtually never contain diacritics.
+        ...users_name_results.diacritic_prefix_matches,
+        ...email_results.diacritic_prefix_matches,
         ...groups_results.begins_with_case_sensitive_matches,
         ...groups_results.begins_with_case_insensitive_matches,
         ...users_name_results.begins_with_case_sensitive_matches,
@@ -1106,12 +1135,33 @@ export function query_matches_person_name(
         should_remove_diacritics,
     );
 
-    return typeahead.query_matches_string_in_order_assume_canonicalized(
-        query,
-        full_name.toLowerCase(),
-        " ",
-        match_prefix,
-    );
+    if (
+        typeahead.query_matches_string_in_order_assume_canonicalized(
+            query,
+            full_name.toLowerCase(),
+            " ",
+            match_prefix,
+        )
+    ) {
+        return true;
+    }
+
+    // For diacritic queries, also allow normalized matches so ASCII users
+    // (e.g. "aaron") remain candidates; triage_raw handles ranking.
+    if (!should_remove_diacritics) {
+        const normalized_query = typeahead.remove_diacritics(query);
+        const normalized_name = people
+            .maybe_remove_diacritics_from_name(person.user, true)
+            .toLowerCase();
+        return typeahead.query_matches_string_in_order_assume_canonicalized(
+            normalized_query,
+            normalized_name,
+            " ",
+            match_prefix,
+        );
+    }
+
+    return false;
 }
 
 export function query_matches_person(
