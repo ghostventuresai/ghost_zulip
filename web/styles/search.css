@@ -335,7 +335,9 @@
                 display: grid;
                 grid-template-columns:
                     var(--length-search-pill-image) minmax(0, 1fr)
-                    var(--length-input-pill-exit);
+                    /* +2px tracks the margin-right on .exit
+                       in input_pill.css. */
+                    calc(var(--length-input-pill-exit) + 2px);
                 align-content: center;
                 /* Don't inherit large line-height for user pills themselves, either. */
                 line-height: 1.1;
