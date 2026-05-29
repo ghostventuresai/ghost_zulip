@@ -227,6 +227,76 @@ class GitlabHookTests(WebhookTestCase):
             "issue_hook__confidential_issue_reopened", expected_subject, expected_message
         )
 
+    def test_create_incident_event_message(self) -> None:
+        expected_topic_name = "mVc / incident #2 Testing"
+        expected_message = "Sathwik Shetty created [incident #2](https://gitlab.com/sathwikshetty33-group/mVc/-/issues/2):\n\n``` quote\nZulip Test\n```"
+        self.check_webhook("issue_hook__incident_created", expected_topic_name, expected_message)
+
+    def test_create_incident_with_assignee_event_message(self) -> None:
+        expected_topic_name = "mVc / incident #6 Testing"
+        expected_message = "Sathwik Shetty created [incident #6](https://gitlab.com/sathwikshetty33-group/mVc/-/issues/6) (assigned to Sathwik Shetty):\n\n``` quote\nIncident was observed.\n```"
+        self.check_webhook(
+            "issue_hook__incident_created_with_assignee", expected_topic_name, expected_message
+        )
+
+    def test_close_incident_event_message(self) -> None:
+        expected_topic_name = "mVc / incident #6 Testing"
+        expected_message = "Sathwik Shetty closed [incident #6](https://gitlab.com/sathwikshetty33-group/mVc/-/issues/6)."
+        self.check_webhook("issue_hook__incident_closed", expected_topic_name, expected_message)
+
+    def test_reopen_incident_event_message(self) -> None:
+        expected_topic_name = "mVc / incident #6 Testing"
+        expected_message = "Sathwik Shetty reopened [incident #6](https://gitlab.com/sathwikshetty33-group/mVc/-/issues/6)."
+        self.check_webhook("issue_hook__incident_reopen", expected_topic_name, expected_message)
+
+    def test_update_incident_event_message(self) -> None:
+        expected_topic_name = "mVc / incident #6 Testing"
+        expected_message = "Sathwik Shetty updated [incident #6](https://gitlab.com/sathwikshetty33-group/mVc/-/issues/6)."
+        self.check_webhook("issue_hook__incident_updated", expected_topic_name, expected_message)
+
+    def test_create_confidential_incident_event_message(self) -> None:
+        expected_topic_name = "mVc / incident #6 Testing"
+        expected_message = "Administrator created [incident #6](http://gitlab.local/root/mvc/-/issues/6):\n\n``` quote\nSample Confidential Incident.\n```"
+        self.check_webhook(
+            "confidential_issue_hook__incident_created", expected_topic_name, expected_message
+        )
+
+    def test_create_confidential_incident_with_assignee_event_message(self) -> None:
+        expected_topic_name = "mVc / incident #7 Testing"
+        expected_message = "Administrator created [incident #7](http://gitlab.local/root/mvc/-/issues/7) (assigned to Administrator):\n\n``` quote\nSample Confidential Incident with assignee.\n```"
+        self.check_webhook(
+            "confidential_issue_hook__incident_created_with_assignee",
+            expected_topic_name,
+            expected_message,
+        )
+
+    def test_close_confidential_incident_event_message(self) -> None:
+        expected_topic_name = "mVc / incident #7 Testing"
+        expected_message = (
+            "Administrator closed [incident #7](http://gitlab.local/root/mvc/-/issues/7)."
+        )
+        self.check_webhook(
+            "confidential_issue_hook__incident_closed", expected_topic_name, expected_message
+        )
+
+    def test_reopen_confidential_incident_event_message(self) -> None:
+        expected_topic_name = "mVc / incident #7 Testing"
+        expected_message = (
+            "Administrator reopened [incident #7](http://gitlab.local/root/mvc/-/issues/7)."
+        )
+        self.check_webhook(
+            "confidential_issue_hook__incident_reopened", expected_topic_name, expected_message
+        )
+
+    def test_update_confidential_incident_event_message(self) -> None:
+        expected_topic_name = "mVc / incident #7 Testing"
+        expected_message = (
+            "Administrator updated [incident #7](http://gitlab.local/root/mvc/-/issues/7)."
+        )
+        self.check_webhook(
+            "confidential_issue_hook__incident_updated", expected_topic_name, expected_message
+        )
+
     def test_note_commit_event_message(self) -> None:
         expected_topic_name = "testing-zulip-gitlab-integration"
         expected_message = "Satyam Bansal [commented](https://gitlab.com/sbansal1999/testing-zulip-gitlab-integration/-/commit/82689ddf00fd7bdadb5c2afb3b94bd555edc9d01#note_1406241063) on [82689ddf00f](https://gitlab.com/sbansal1999/testing-zulip-gitlab-integration/-/commit/82689ddf00fd7bdadb5c2afb3b94bd555edc9d01):\n``` quote\nWow what a beautiful commit.\n```"
