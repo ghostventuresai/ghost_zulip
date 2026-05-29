@@ -842,6 +842,58 @@ test("topics_seen_for", ({override}) => {
     assert.deepEqual(ct.topics_seen_for(""), []);
 });
 
+test("should_suppress_topic_typeahead", () => {
+    // An empty query is never suppressed, even when the empty topic (which
+    // renders as a non-empty display name) is among the items.
+    assert.ok(!ct.should_suppress_topic_typeahead("", ["", "design"]));
+
+    // An exact match against an existing topic suppresses the typeahead,
+    // normalizing case and surrounding whitespace.
+    assert.ok(ct.should_suppress_topic_typeahead("design", ["design", "other"]));
+    assert.ok(ct.should_suppress_topic_typeahead("  DESIGN ", ["Design"]));
+
+    // A query that names no existing topic is not suppressed.
+    assert.ok(!ct.should_suppress_topic_typeahead("new topic", ["design"]));
+
+    // People suggestions keep the typeahead open even on an exact match.
+    assert.ok(!ct.should_suppress_topic_typeahead("design", ["design", cordelia_item]));
+});
+
+test("topic typeahead auto-opens when topic creation is disabled", ({
+    override,
+    override_rewire,
+}) => {
+    let topic_edit_config;
+    override(bootstrap_typeahead, "Typeahead", (_input_element, config) => {
+        topic_edit_config = config;
+    });
+
+    let topic_creation_allowed = true;
+    override_rewire(stream_data, "can_create_new_topics_in_stream", () => topic_creation_allowed);
+
+    ct.initialize_topic_edit_typeahead($.create("fake-topic-edit-input"), "Denmark", false);
+
+    // The same typeahead instance reflects the channel's live permission,
+    // so it auto-opens on focus (showOnFocus) and shows for an empty query
+    // (helpOnEmptyStrings) exactly when topic creation is disabled.
+    topic_creation_allowed = false;
+    assert.ok(topic_edit_config.showOnFocus());
+    assert.ok(topic_edit_config.helpOnEmptyStrings());
+
+    topic_creation_allowed = true;
+    assert.ok(!topic_edit_config.showOnFocus());
+    assert.ok(!topic_edit_config.helpOnEmptyStrings());
+
+    // With no channel resolved, topic creation is treated as allowed, so
+    // the typeahead does not auto-open.
+    ct.initialize_topic_edit_typeahead($.create("fake-missing-stream-input"), "Nonexistent", false);
+    topic_creation_allowed = false;
+    assert.ok(!topic_edit_config.showOnFocus());
+    assert.ok(!topic_edit_config.helpOnEmptyStrings());
+
+    assert.equal(topic_edit_config.shouldSuppressShowCallback, ct.should_suppress_topic_typeahead);
+});
+
 test("content_typeahead_selected", ({override}) => {
     const input_element = {
         $element: {},
