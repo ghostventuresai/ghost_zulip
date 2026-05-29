@@ -259,6 +259,9 @@ export class Typeahead<ItemType extends string | object> {
     // Used to determine whether the typeahead should be shown,
     // when the user clicks anywhere on the input element.
     showOnClick: boolean;
+    // Used to determine whether the typeahead should be shown,
+    // when the input element gains focus.
+    showOnFocus: () => boolean;
     // Used for custom situations where we want to hide the typeahead
     // after selecting an option, instead of the default call to lookup().
     hideAfterSelect: () => boolean;
@@ -311,6 +314,8 @@ export class Typeahead<ItemType extends string | object> {
         this.shouldHighlightFirstResult = options.shouldHighlightFirstResult ?? (() => true);
         this.updateElementContent = options.updateElementContent ?? true;
         this.showOnClick = options.showOnClick ?? true;
+        const showOnFocus = options.showOnFocus ?? false;
+        this.showOnFocus = typeof showOnFocus === "function" ? showOnFocus : () => showOnFocus;
         this.hideAfterSelect = options.hideAfterSelect ?? (() => true);
         this.hideOnEmptyAfterBackspace = options.hideOnEmptyAfterBackspace ?? false;
         this.getCustomItemClassname = options.getCustomItemClassname;
@@ -681,6 +686,7 @@ export class Typeahead<ItemType extends string | object> {
             .on("keypress", this.keypress.bind(this))
             .on("keyup", this.keyup.bind(this))
             .on("click", this.element_click.bind(this))
+            .on("focus", this.element_focus.bind(this))
             .on("keydown", this.keydown.bind(this))
             .on("typeahead.refreshPosition", this.refreshPosition.bind(this));
 
@@ -701,7 +707,7 @@ export class Typeahead<ItemType extends string | object> {
     unlisten(): void {
         this.hide();
         this.$container.remove();
-        const events = ["blur", "keydown", "keyup", "keypress", "click"];
+        const events = ["blur", "keydown", "keyup", "keypress", "click", "focus"];
         for (const event of events) {
             $(this.input_element.$element).off(event);
         }
@@ -897,10 +903,27 @@ export class Typeahead<ItemType extends string | object> {
             return;
         }
 
+        if (this.shown && this.showOnFocus()) {
+            // When showOnFocus is enabled, the focus event that precedes
+            // this click already opened the menu, so skip the redundant
+            // lookup for the same gesture.
+            return;
+        }
+
         // Update / hide the typeahead menu if the user clicks anywhere
         // inside the typing area. This is important in textarea elements
         // such as the compose box where multiple typeahead can exist,
         // and we want to prevent misplaced typeahead insertion.
+        this.lookup(false);
+    }
+
+    element_focus(): void {
+        // The focus event also fires when we programmatically refocus the
+        // input (e.g. from blur()), so bail if the menu is already shown to
+        // avoid a redundant lookup.
+        if (this.shown || !this.showOnFocus()) {
+            return;
+        }
         this.lookup(false);
     }
 
@@ -978,6 +1001,7 @@ type TypeaheadOptions<ItemType> = {
     shouldHighlightFirstResult?: () => boolean;
     updateElementContent?: boolean;
     showOnClick?: boolean;
+    showOnFocus?: boolean | (() => boolean);
     hideAfterSelect?: () => boolean;
     getCustomItemClassname?: (item: ItemType) => string;
     shouldSuppressShowCallback?: (
