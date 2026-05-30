@@ -227,6 +227,34 @@ def get_key_result_event_body(
     )
 
 
+def get_objective_created_event_body(payload: WildValue, include_title: bool, realm: Realm) -> str:
+    stringified_description = get_work_item_description(payload)
+
+    return get_pull_request_event_message(
+        user_name=get_user_name(payload, realm),
+        action="created",
+        url=get_object_url(payload),
+        number=payload["object_attributes"]["iid"].tame(check_int),
+        message=stringified_description,
+        assignees=replace_assignees_username_with_name(get_assignees(payload)),
+        type="objective",
+        title=payload["object_attributes"]["title"].tame(check_string) if include_title else None,
+    )
+
+
+def get_objective_event_body(
+    action: str, payload: WildValue, include_title: bool, realm: Realm
+) -> str:
+    return get_pull_request_event_message(
+        user_name=get_user_name(payload, realm),
+        action=action,
+        url=get_object_url(payload),
+        number=payload["object_attributes"]["iid"].tame(check_int),
+        type="objective",
+        title=payload["object_attributes"]["title"].tame(check_string) if include_title else None,
+    )
+
+
 def get_merge_request_updated_event_body(
     payload: WildValue, include_title: bool, realm: Realm
 ) -> str:
@@ -782,6 +810,10 @@ EVENT_FUNCTION_MAPPER: dict[str, EventFunction] = {
     "Issue Hook Key Result close": partial(get_key_result_event_body, "closed"),
     "Issue Hook Key Result reopen": partial(get_key_result_event_body, "reopened"),
     "Issue Hook Key Result update": partial(get_key_result_event_body, "updated"),
+    "Issue Hook Objective open": get_objective_created_event_body,
+    "Issue Hook Objective close": partial(get_objective_event_body, "closed"),
+    "Issue Hook Objective reopen": partial(get_objective_event_body, "reopened"),
+    "Issue Hook Objective update": partial(get_objective_event_body, "updated"),
     "Confidential Issue Hook open": get_issue_created_event_body,
     "Confidential Issue Hook close": partial(get_issue_event_body, "closed"),
     "Confidential Issue Hook reopen": partial(get_issue_event_body, "reopened"),
@@ -798,6 +830,10 @@ EVENT_FUNCTION_MAPPER: dict[str, EventFunction] = {
     "Confidential Issue Hook Key Result close": partial(get_key_result_event_body, "closed"),
     "Confidential Issue Hook Key Result reopen": partial(get_key_result_event_body, "reopened"),
     "Confidential Issue Hook Key Result update": partial(get_key_result_event_body, "updated"),
+    "Confidential Issue Hook Objective open": get_objective_created_event_body,
+    "Confidential Issue Hook Objective close": partial(get_objective_event_body, "closed"),
+    "Confidential Issue Hook Objective reopen": partial(get_objective_event_body, "reopened"),
+    "Confidential Issue Hook Objective update": partial(get_objective_event_body, "updated"),
     "Note Hook Commit": get_commented_commit_event_body,
     "Note Hook MergeRequest": get_commented_merge_request_event_body,
     "Note Hook Issue": get_commented_issue_event_body,
@@ -994,7 +1030,7 @@ def get_event(request: HttpRequest, payload: WildValue, branches: str | None) ->
         work_item_type = payload["object_attributes"].get("type", "").tame(check_string)
         # Regular issues report `type` as "Issue", which we
         # don't append to the event name to avoid a redundant "Issue Hook Issue open".
-        if work_item_type in ["Incident", "Task", "Key Result"]:
+        if work_item_type in ["Incident", "Task", "Key Result", "Objective"]:
             event += f" {work_item_type}"
         action = payload["object_attributes"].get("action", "open").tame(check_string)
         event = f"{event} {action}"
