@@ -283,6 +283,36 @@ def get_test_case_event_body(
     )
 
 
+def get_requirement_created_event_body(
+    payload: WildValue, include_title: bool, realm: Realm
+) -> str:
+    stringified_description = get_work_item_description(payload)
+
+    return get_pull_request_event_message(
+        user_name=get_user_name(payload, realm),
+        action="created",
+        url=get_object_url(payload),
+        number=payload["object_attributes"]["iid"].tame(check_int),
+        message=stringified_description,
+        assignees=replace_assignees_username_with_name(get_assignees(payload)),
+        type="requirement",
+        title=payload["object_attributes"]["title"].tame(check_string) if include_title else None,
+    )
+
+
+def get_requirement_event_body(
+    action: str, payload: WildValue, include_title: bool, realm: Realm
+) -> str:
+    return get_pull_request_event_message(
+        user_name=get_user_name(payload, realm),
+        action=action,
+        url=get_object_url(payload),
+        number=payload["object_attributes"]["iid"].tame(check_int),
+        type="requirement",
+        title=payload["object_attributes"]["title"].tame(check_string) if include_title else None,
+    )
+
+
 def get_merge_request_updated_event_body(
     payload: WildValue, include_title: bool, realm: Realm
 ) -> str:
@@ -846,6 +876,10 @@ EVENT_FUNCTION_MAPPER: dict[str, EventFunction] = {
     "Issue Hook Test Case close": partial(get_test_case_event_body, "closed"),
     "Issue Hook Test Case reopen": partial(get_test_case_event_body, "reopened"),
     "Issue Hook Test Case update": partial(get_test_case_event_body, "updated"),
+    "Issue Hook Requirement open": get_requirement_created_event_body,
+    "Issue Hook Requirement close": partial(get_requirement_event_body, "closed"),
+    "Issue Hook Requirement reopen": partial(get_requirement_event_body, "reopened"),
+    "Issue Hook Requirement update": partial(get_requirement_event_body, "updated"),
     "Confidential Issue Hook open": get_issue_created_event_body,
     "Confidential Issue Hook close": partial(get_issue_event_body, "closed"),
     "Confidential Issue Hook reopen": partial(get_issue_event_body, "reopened"),
@@ -1066,9 +1100,27 @@ def get_event(request: HttpRequest, payload: WildValue, branches: str | None) ->
         work_item_type = payload["object_attributes"].get("type", "").tame(check_string)
         # Regular issues report `type` as "Issue", which we
         # don't append to the event name to avoid a redundant "Issue Hook Issue open".
-        if work_item_type in ["Incident", "Task", "Key Result", "Objective", "Test Case"]:
+        if work_item_type in [
+            "Incident",
+            "Task",
+            "Key Result",
+            "Objective",
+            "Test Case",
+            "Requirement",
+        ]:
             event += f" {work_item_type}"
         action = payload["object_attributes"].get("action", "open").tame(check_string)
+        # Requirements combine updated/closed/repoened actions into update action,
+        # but state updates(reopned and closed) have a `state_id` field in the `changes` section of the payload.
+        if (
+            work_item_type == "Requirement"
+            and action == "update"
+            and "state_id" in payload["changes"]
+        ):
+            if payload["object_attributes"]["state"].tame(check_string) == "closed":
+                action = "close"
+            else:
+                action = "reopen"
         event = f"{event} {action}"
     elif event in ["Confidential Note Hook", "Note Hook"]:
         action = payload["object_attributes"]["noteable_type"].tame(check_string)
