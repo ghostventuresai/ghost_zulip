@@ -125,7 +125,13 @@ def validate_attachment_request(
                 ),
             ),
         )
-        attachment.refresh_from_db()
+        try:
+            attachment.refresh_from_db()
+        except Attachment.DoesNotExist:
+            # The attachment was deleted concurrently with this
+            # request; report it as not existing, just as if we
+            # had observed that initially.
+            return False, None
 
     if user_profile.id == attachment.owner_id:
         # If you own the file, you can access it.
