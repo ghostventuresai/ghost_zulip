@@ -19,6 +19,7 @@ from zerver.lib.digest import (
     enqueue_emails,
     gather_new_streams,
     get_hot_topics,
+    get_min_recent_message_id,
     get_new_messages_count,
     get_recent_topics,
     get_recently_created_streams,
@@ -565,13 +566,47 @@ class TestDigestEmailMessages(ZulipTestCase):
         self.subscribe(othello, "Verona")
         cutoff = timezone_now() - timedelta(days=5)
 
+        # No message sent since the cutoff.
+        min_recent_message_id = get_min_recent_message_id(othello.realm_id, cutoff)
+        self.assertIsNone(min_recent_message_id)
+        self.assertEqual(get_new_messages_count(othello, min_recent_message_id, cutoff), 0)
+
         senders = ["hamlet", "cordelia", "default_bot"]
         # Exclude messages sent by bots from digests, as only human messages should be considered.
         new_messages_count = len(self.simulate_stream_conversation("Verona", senders)) - 1
 
+        min_recent_message_id = get_min_recent_message_id(othello.realm_id, cutoff)
+        self.assertIsNotNone(min_recent_message_id)
         self.assertEqual(
-            get_new_messages_count(othello, cutoff),
+            get_new_messages_count(othello, min_recent_message_id, cutoff),
             new_messages_count,
+        )
+
+    def test_get_new_messages_count_excludes_imported_old_messages(self) -> None:
+        """
+        We bound the count query on message_id for performance, but a realm
+        import assigns fresh (high) message_ids to old-dated messages.
+        Verify that such messages are not counted as new.
+        """
+        Message.objects.all().delete()
+        othello = self.example_user("othello")
+        self.subscribe(othello, "Verona")
+        cutoff = timezone_now() - timedelta(days=5)
+
+        new_messages_count = len(
+            self.simulate_stream_conversation("Verona", ["hamlet", "cordelia"])
+        )
+
+        # Simulate an imported message: the highest message_id, but a date_sent
+        # well before the cutoff.
+        imported_message_id = self.send_stream_message(
+            self.example_user("hamlet"), "Verona", "imported content"
+        )
+        Message.objects.filter(id=imported_message_id).update(date_sent=cutoff - timedelta(days=30))
+
+        min_message_id = get_min_recent_message_id(othello.realm_id, cutoff)
+        self.assertEqual(
+            get_new_messages_count(othello, min_message_id, cutoff), new_messages_count
         )
 
     @mock.patch("zerver.lib.digest.send_future_email")
@@ -608,7 +643,7 @@ class TestDigestEmailMessages(ZulipTestCase):
         one_click_unsubscribe_link(othello, "digest")
         # Clear the LRU cache on the stream topics
         get_recent_topics.cache_clear()
-        with self.assert_database_query_count(8):
+        with self.assert_database_query_count(9):
             bulk_handle_digest_email([othello.id], cutoff)
 
         self.assertEqual(mock_send_future_email.call_count, 1)
@@ -621,7 +656,7 @@ class TestDigestEmailMessages(ZulipTestCase):
         stream.date_created = timezone_now() - timedelta(days=3)
         stream.save()
 
-        with self.assert_database_query_count(8):
+        with self.assert_database_query_count(9):
             bulk_handle_digest_email([othello.id], cutoff)
 
         self.assertEqual(mock_send_future_email.call_count, 2)
