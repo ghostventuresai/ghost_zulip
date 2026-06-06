@@ -1205,10 +1205,21 @@ export function build_termlet_matcher(termlet: string): (user: User) => boolean 
     termlet = termlet.trim();
     const should_remove_diacritics = !typeahead.contains_diacritics(termlet);
 
-    return function (user: User): boolean {
-        const full_name = maybe_remove_diacritics_from_name(user, should_remove_diacritics);
+    const has_unspaced_script = util.has_unspaced_script(termlet);
 
-        const names = full_name.toLowerCase().split(" ");
+    return function (user: User): boolean {
+        let full_name = maybe_remove_diacritics_from_name(user, should_remove_diacritics);
+
+        full_name = full_name.replaceAll("\u3000", " ");
+        const lower_full_name = full_name.toLowerCase();
+
+        // For unspaced scripts (e.g., Han), ignore word boundaries and perform a pure substring match
+        if (has_unspaced_script) {
+            const name_without_spaces = lower_full_name.replaceAll(/\s+/g, "");
+            return name_without_spaces.includes(termlet);
+        }
+
+        const names = lower_full_name.split(" ");
 
         return names.some((name) => name.startsWith(termlet));
     };

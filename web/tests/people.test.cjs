@@ -297,6 +297,12 @@ const imported_user = {
     is_imported_stub: true,
 };
 
+const tanaka = make_user({
+    email: "tanaka_t@example.com",
+    user_id: 1206,
+    full_name: "田中　太郎",
+});
+
 function get_all_persons() {
     return people.filter_all_persons(() => true);
 }
@@ -828,6 +834,7 @@ run_test("filtered_users", () => {
     people.add_active_user(linus);
     people.add_active_user(noah);
     people.add_active_user(plain_noah);
+    people.add_active_user(tanaka);
 
     const search_term = "a";
     const users = people.get_realm_users();
@@ -838,7 +845,7 @@ run_test("filtered_users", () => {
     assert.ok(!filtered_people.has(charles.user_id));
 
     filtered_people = people.filter_people_by_search_terms(users, "");
-    assert.equal(filtered_people.size, 7);
+    assert.equal(filtered_people.size, 8);
 
     filtered_people = people.filter_people_by_search_terms(users, "ltorv");
     assert.equal(filtered_people.size, 1);
@@ -872,6 +879,19 @@ run_test("filtered_users", () => {
     filtered_people = people.filter_people_by_search_terms(users, "nöôáàh Ëme");
     assert.equal(filtered_people.size, 1);
     assert.ok(filtered_people.has(noah.user_id));
+
+    // Test unspaced scripts (Han) and full-width space normalization
+    filtered_people = people.filter_people_by_search_terms(users, "田中太郎");
+    assert.equal(filtered_people.size, 1);
+    assert.ok(filtered_people.has(tanaka.user_id));
+
+    filtered_people = people.filter_people_by_search_terms(users, "田中　太郎");
+    assert.equal(filtered_people.size, 1);
+    assert.ok(filtered_people.has(tanaka.user_id));
+
+    filtered_people = people.filter_people_by_search_terms(users, "郎");
+    assert.equal(filtered_people.size, 1);
+    assert.ok(filtered_people.has(tanaka.user_id));
 });
 
 run_test("dm_matches_search_string", () => {

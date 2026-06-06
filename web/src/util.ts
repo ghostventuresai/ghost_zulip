@@ -633,3 +633,16 @@ export let max_text_content_width = (candidates: string[], css_class?: string): 
 export function rewire_max_text_content_width(value: typeof max_text_content_width): void {
     max_text_content_width = value;
 }
+
+// Scripts that don't typically use spaces for word separation.
+const UN_SPACED_SCRIPT_NAMES = ["Han", "Hiragana", "Katakana", "Thai", "Lao"];
+
+// Constructs: /[\p{Script=Han}\p{Script=Hiragana}...]/u
+const unspaced_scripts_regex = new RegExp(
+    `[${UN_SPACED_SCRIPT_NAMES.map((s) => `\\p{Script=${s}}`).join("")}]`,
+    "u",
+);
+
+export function has_unspaced_script(text: string): boolean {
+    return unspaced_scripts_regex.test(text);
+}
