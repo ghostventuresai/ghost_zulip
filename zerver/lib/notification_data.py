@@ -4,8 +4,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from zerver.lib.mention import MentionData
+from zerver.lib.topic import participants_for_topic
 from zerver.lib.user_groups import get_user_group_member_ids
-from zerver.models import NamedUserGroup, UserProfile, UserTopic
+from zerver.models import Message, NamedUserGroup, Recipient, UserProfile, UserTopic
 from zerver.models.scheduled_jobs import NotificationTriggers
 
 
@@ -404,3 +405,40 @@ def get_mentioned_user_group(
             smallest_mentioned_user_group = current_mentioned_user_group
 
     return smallest_mentioned_user_group
+
+
+def get_smallest_topic_participant_count(
+    missed_messages: list[dict[str, Any]], user_profile: UserProfile
+) -> int | None:
+    if not missed_messages:
+        return None
+
+    message_ids_to_fetch = [msg["message_id"] for msg in missed_messages if "message" not in msg]
+
+    fetched_messages = {}
+    if message_ids_to_fetch:
+        messages = Message.objects.filter(id__in=message_ids_to_fetch).select_related("recipient")
+        fetched_messages = {m.id: m for m in messages}
+
+    unique_topics: set[tuple[int, str]] = set()
+
+    for msg_dict in missed_messages:
+        message = msg_dict.get("message") or fetched_messages.get(msg_dict["message_id"])
+
+        if message is None:
+            continue
+
+        if message.recipient.type == Recipient.STREAM:
+            unique_topics.add((message.recipient_id, message.topic_name()))
+
+    smallest_topic_size: int | None = None
+
+    for recipient_id, topic_name in unique_topics:
+        current_topic_size = len(
+            participants_for_topic(user_profile.realm_id, recipient_id, topic_name)
+        )
+
+        if smallest_topic_size is None or current_topic_size < smallest_topic_size:
+            smallest_topic_size = current_topic_size
+
+    return smallest_topic_size

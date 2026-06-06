@@ -13,6 +13,7 @@ from analytics.models import RealmCount
 from corporate.lib.stripe import BillingUserCounts
 from zerver.actions.message_delete import do_delete_messages
 from zerver.actions.message_edit import check_update_message
+from zerver.actions.reactions import do_add_reaction
 from zerver.actions.user_groups import add_subgroups_to_user_group, check_add_user_group
 from zerver.actions.user_settings import do_change_user_setting
 from zerver.actions.user_topics import do_set_user_topic_visibility_policy
@@ -24,7 +25,7 @@ from zerver.lib.push_notifications import (
 from zerver.lib.remote_server import PushNotificationBouncerRetryLaterError
 from zerver.lib.test_classes import PushNotificationTestCase
 from zerver.lib.test_helpers import activate_push_notification_service
-from zerver.models import PushDeviceToken, Recipient, UserMessage, UserTopic
+from zerver.models import Message, PushDeviceToken, Recipient, UserMessage, UserTopic
 from zerver.models.realms import get_realm
 from zerver.models.recipients import get_or_create_direct_message_group
 from zerver.models.scheduled_jobs import NotificationTriggers
@@ -679,7 +680,7 @@ class HandlePushNotificationTest(PushNotificationTestCase):
         )
         UserMessage.objects.create(user_profile=self.user_profile, message=message)
         missed_message = {"message_id": message.id, "trigger": NotificationTriggers.DIRECT_MESSAGE}
-        test_end_to_end(missed_message, db_query_count=8)
+        test_end_to_end(missed_message, db_query_count=9)
 
         # Channel message
         # 3 extra queries than 1:1 DM
@@ -690,7 +691,7 @@ class HandlePushNotificationTest(PushNotificationTestCase):
         message = self.get_message(Recipient.STREAM, channel.id, realm.id)
         UserMessage.objects.create(user_profile=self.user_profile, message=message)
         missed_message = {"message_id": message.id, "trigger": NotificationTriggers.STREAM_PUSH}
-        test_end_to_end(missed_message, db_query_count=10)
+        test_end_to_end(missed_message, db_query_count=12)
 
         # Channel message: private channel + user-group mention
         # 3 extra queries than prev:
@@ -706,7 +707,7 @@ class HandlePushNotificationTest(PushNotificationTestCase):
             "trigger": NotificationTriggers.MENTION,
             "mentioned_user_group_id": user_group.id,
         }
-        test_end_to_end(missed_message, db_query_count=13)
+        test_end_to_end(missed_message, db_query_count=15)
 
     def test_send_remove_notifications_to_bouncer(self) -> None:
         self.setup_apns_tokens()
@@ -965,7 +966,9 @@ class HandlePushNotificationTest(PushNotificationTestCase):
             mock_send_android.assert_called_with(user_identity, android_devices, {"gcm": True}, {})
             mock_push_notifications.assert_called_once()
 
-    @override_settings(MAX_GROUP_SIZE_FOR_MENTION_REACTIVATION=2)
+    @override_settings(
+        MAX_GROUP_SIZE_FOR_MENTION_REACTIVATION=2, MAX_TOPIC_SIZE_FOR_MENTION_REACTIVATION=2
+    )
     @mock.patch("zerver.lib.push_notifications.push_notifications_configured", return_value=True)
     def test_user_push_soft_reactivate_soft_deactivated_user(
         self, mock_push_notifications: mock.MagicMock
@@ -991,6 +994,13 @@ class HandlePushNotificationTest(PushNotificationTestCase):
             zulip_realm, "subgroup", [othello, cordelia], acting_user=othello
         )
         add_subgroups_to_user_group(large_user_group, [subgroup], acting_user=None)
+
+        for user in [othello, cordelia, self.user_profile]:
+            self.subscribe(user, "Denmark")
+            self.send_stream_message(user, "Denmark", "seeding", topic_name="large_topic")
+
+        self.send_stream_message(othello, "Denmark", "seeding", topic_name="small_topic")
+        self.send_stream_message(self.user_profile, "Denmark", "seeding", topic_name="small_topic")
 
         # Personal mention in a stream message should soft reactivate the user
         def mention_in_stream() -> None:
@@ -1117,6 +1127,90 @@ class HandlePushNotificationTest(PushNotificationTestCase):
 
         self.soft_deactivate_main_user()
         self.expect_to_stay_long_term_idle(self.user_profile, send_large_group_mention)
+
+        self.subscribe(cordelia, "Denmark")
+        self.subscribe(self.user_profile, "Denmark")
+
+        self.send_stream_message(othello, "Denmark", "msg", topic_name="large_topic")
+        self.send_stream_message(cordelia, "Denmark", "msg", topic_name="large_topic")
+        self.send_stream_message(self.user_profile, "Denmark", "msg", topic_name="large_topic")
+
+        self.send_stream_message(othello, "Denmark", "msg", topic_name="small_topic")
+        self.send_stream_message(self.user_profile, "Denmark", "msg", topic_name="small_topic")
+
+        def send_small_topic_mention() -> None:
+            mention = "@**topic**"
+            stream_mentioned_message_id = self.send_stream_message(
+                othello, "Denmark", mention, topic_name="small_topic"
+            )
+            handle_push_notification(
+                self.user_profile.id,
+                {
+                    "message_id": stream_mentioned_message_id,
+                    "trigger": NotificationTriggers.TOPIC_WILDCARD_MENTION,
+                },
+            )
+
+        self.soft_deactivate_main_user()
+        self.expect_soft_reactivation(self.user_profile, send_small_topic_mention)
+
+        def send_large_topic_mention() -> None:
+            mention = "@**topic**"
+            stream_mentioned_message_id = self.send_stream_message(
+                othello, "Denmark", mention, topic_name="large_topic"
+            )
+            handle_push_notification(
+                self.user_profile.id,
+                {
+                    "message_id": stream_mentioned_message_id,
+                    "trigger": NotificationTriggers.TOPIC_WILDCARD_MENTION,
+                },
+            )
+
+        self.soft_deactivate_main_user()
+        self.expect_to_stay_long_term_idle(self.user_profile, send_large_topic_mention)
+
+        def send_reaction_heavy_topic_mention() -> None:
+            initial_msg_id = self.send_stream_message(
+                othello, "Denmark", "msg", topic_name="reaction_topic"
+            )
+            initial_msg = Message.objects.get(id=initial_msg_id)
+
+            do_add_reaction(cordelia, initial_msg, "smile", "1f642", "unicode_emoji")
+            do_add_reaction(self.user_profile, initial_msg, "tada", "1f389", "unicode_emoji")
+
+            mention = "@**topic**"
+            stream_mentioned_message_id = self.send_stream_message(
+                othello, "Denmark", mention, topic_name="reaction_topic"
+            )
+            handle_push_notification(
+                self.user_profile.id,
+                {
+                    "message_id": stream_mentioned_message_id,
+                    "trigger": NotificationTriggers.TOPIC_WILDCARD_MENTION,
+                },
+            )
+
+        self.soft_deactivate_main_user()
+        self.expect_to_stay_long_term_idle(self.user_profile, send_reaction_heavy_topic_mention)
+
+        def send_direct_message_with_topic_wildcard_trigger() -> None:
+            personal_message_id = self.send_personal_message(
+                othello, self.user_profile, "This is a DM"
+            )
+
+            handle_push_notification(
+                self.user_profile.id,
+                {
+                    "message_id": personal_message_id,
+                    "trigger": NotificationTriggers.TOPIC_WILDCARD_MENTION,
+                },
+            )
+
+        self.soft_deactivate_main_user()
+        self.expect_soft_reactivation(
+            self.user_profile, send_direct_message_with_topic_wildcard_trigger
+        )
 
     @mock.patch("zerver.lib.push_notifications.logger.info")
     @mock.patch("zerver.lib.push_notifications.push_notifications_configured", return_value=True)
