@@ -429,6 +429,7 @@ run_test("stream-links", ({mock_template}) => {
     const $stream = $.create("a.stream");
     $stream.set_find_results(".highlight", []);
     $stream.attr("data-stream-id", stream.stream_id);
+    $stream.set_matches("a.stream", true);
 
     const $stream_topic = $.create("a.stream-topic");
     $stream_topic.set_find_results(".highlight", []);
@@ -439,6 +440,7 @@ run_test("stream-links", ({mock_template}) => {
     $stream_topic[0].replaceWith = noop;
     $stream_topic.addClass("stream-topic");
     $stream_topic.text("#random > topic name > still the topic name");
+    $stream_topic.set_matches("a.stream", false);
 
     $content.set_find_results("a.stream", $stream);
     $content.set_find_results("a.stream-topic, a.message-link", $stream_topic);
@@ -487,6 +489,7 @@ run_test("topic-link (empty string topic)", ({mock_template}) => {
     $channel_topic.attr("href", `/#narrow/channel/${stream.stream_id}-random/topic/`);
     $channel_topic[0].replaceWith = noop;
     $channel_topic.addClass("stream-topic");
+    $channel_topic.set_matches("a.stream", false);
     $channel_topic.html(`#random &gt; <em>${REALM_EMPTY_TOPIC_DISPLAY_NAME}</em>`);
     $content.set_find_results("a.stream-topic, a.message-link", $channel_topic);
 
@@ -526,6 +529,7 @@ run_test("message-links", ({mock_template}) => {
     );
     $channel_topic_message[0].replaceWith = noop;
     $channel_topic_message.addClass("message-link");
+    $channel_topic_message.set_matches("a.stream", false);
     $channel_topic_message.html(
         `#${stream.name} &gt; <em>${REALM_EMPTY_TOPIC_DISPLAY_NAME}</em> @ 💬`,
     );
@@ -861,12 +865,14 @@ run_test("stream-private", ({mock_template}) => {
     const $stream = $.create("a.stream");
     $stream.attr("data-stream-id", private_stream.stream_id);
     $stream.set_find_results(".highlight", []);
+    $stream.set_matches("a.stream", true);
 
     const $topic = $.create("a.stream-topic");
     $topic.attr("href", `/#narrow/channel/${private_stream.stream_id}-secret-stream/topic/test`);
     $topic.set_find_results(".highlight", []);
     $topic.addClass("stream-topic");
     $topic[0].replaceWith = noop;
+    $topic.set_matches("a.stream", false);
 
     const $message_link = $.create("a.message-link");
     $message_link.attr(
@@ -875,6 +881,7 @@ run_test("stream-private", ({mock_template}) => {
     );
     $message_link.set_find_results(".highlight", []);
     $message_link[0].replaceWith = noop;
+    $message_link.set_matches("a.stream", false);
 
     $content.set_find_results("a.stream", $stream);
     $content.set_find_results("a.stream-topic, a.message-link", [...$topic, ...$message_link]);
@@ -927,6 +934,7 @@ run_test("stream-web-public", ({mock_template}) => {
     const $stream = $.create("a.stream");
     $stream.attr("data-stream-id", web_public_stream.stream_id);
     $stream.set_find_results(".highlight", []);
+    $stream.set_matches("a.stream", true);
 
     const $topic = $.create("a.stream-topic");
     $topic.attr(
@@ -936,6 +944,7 @@ run_test("stream-web-public", ({mock_template}) => {
     $topic.set_find_results(".highlight", []);
     $topic.addClass("stream-topic");
     $topic[0].replaceWith = noop;
+    $topic.set_matches("a.stream", false);
 
     const $message_link = $.create("a.message-link");
     $message_link.attr(
@@ -944,6 +953,7 @@ run_test("stream-web-public", ({mock_template}) => {
     );
     $message_link.set_find_results(".highlight", []);
     $message_link[0].replaceWith = noop;
+    $message_link.set_matches("a.stream", false);
 
     $content.set_find_results("a.stream", $stream);
     $content.set_find_results("a.stream-topic, a.message-link", [...$topic, ...$message_link]);
@@ -999,12 +1009,14 @@ run_test("stream-archived", ({mock_template}) => {
     const $stream = $.create("a.stream");
     $stream.attr("data-stream-id", archived_stream.stream_id);
     $stream.set_find_results(".highlight", []);
+    $stream.set_matches("a.stream", true);
 
     const $topic = $.create("a.stream-topic");
     $topic.attr("href", `/#narrow/channel/${archived_stream.stream_id}-old-stream/topic/test`);
     $topic.set_find_results(".highlight", []);
     $topic.addClass("stream-topic");
     $topic[0].replaceWith = noop;
+    $topic.set_matches("a.stream", false);
 
     const $message_link = $.create("a.message-link");
     $message_link.attr(
@@ -1013,6 +1025,7 @@ run_test("stream-archived", ({mock_template}) => {
     );
     $message_link.set_find_results(".highlight", []);
     $message_link[0].replaceWith = noop;
+    $message_link.set_matches("a.stream", false);
 
     $content.set_find_results("a.stream", $stream);
     $content.set_find_results("a.stream-topic, a.message-link", [...$topic, ...$message_link]);
