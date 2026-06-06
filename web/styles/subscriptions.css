@@ -1116,6 +1116,14 @@ h4.stream_setting_subsection_title {
         .bottom-bar .stream-message-count {
             white-space: nowrap;
             color: hsl(0deg 0% 67%);
+            display: flex;
+            align-items: center;
+            gap: 0.2em;
+        }
+
+        .top-bar .subscriber-count .zulip-icon-user,
+        .top-bar .subscriber-count .zulip-icon-lock {
+            font-size: 0.9em;
         }
 
         .top-bar .subscriber-count-text,

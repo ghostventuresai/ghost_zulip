@@ -36,6 +36,11 @@ a.help_link_widget {
         top: 1px;
     }
 
+    .zulip-icon-help {
+        vertical-align: -0.2em;
+        font-size: 0.9em;
+    }
+
     &:hover {
         color: inherit;
         opacity: 1;
