@@ -1576,17 +1576,43 @@ function compose_trigger_selection(event: JQuery.KeyDownEvent): boolean {
     return false;
 }
 
+// Used to hide the auto-opened topic typeahead once the input already
+// names an existing topic exactly, since there is then nothing left to
+// suggest. We never suppress an empty query (the typeahead should still
+// list the existing topics) nor when there are non-topic suggestions
+// such as people to show.
+export function should_suppress_topic_typeahead(
+    query: string,
+    items: (string | UserPillData)[],
+): boolean {
+    if (query === "") {
+        return false;
+    }
+    if (items.some((item) => typeof item !== "string")) {
+        return false;
+    }
+    const normalized_query = util.get_final_topic_display_name(query).trim().toLowerCase();
+    return items.some(
+        (item) =>
+            typeof item === "string" &&
+            util.get_final_topic_display_name(item).trim().toLowerCase() === normalized_query,
+    );
+}
+
 export function initialize_topic_edit_typeahead(
     form_field: JQuery<HTMLInputElement>,
     stream_name: string,
     dropup: boolean,
 ): Typeahead<string> {
+    const stream_id = stream_data.get_stream_id(stream_name);
     const bootstrap_typeahead_input: TypeaheadInputElement = {
         $element: form_field,
         type: "input",
     };
     return new Typeahead(bootstrap_typeahead_input, {
         dropup,
+        helpOnEmptyStrings: () => stream_data.is_topic_creation_disabled(stream_id),
+        showOnFocus: () => stream_data.is_topic_creation_disabled(stream_id),
         item_html(_query: string): (item: string) => string {
             return function (item: string): string {
                 const is_empty_string_topic = item === "";
@@ -1601,7 +1627,6 @@ export function initialize_topic_edit_typeahead(
             return get_topic_matcher(query);
         },
         sorter(items: string[], query: string): string[] {
-            const stream_id = stream_data.get_stream_id(stream_name);
             const sorted = typeahead_helper.sorter(query, items, (x) =>
                 util.get_final_topic_display_name(x),
             );
@@ -1616,7 +1641,6 @@ export function initialize_topic_edit_typeahead(
             return sorted;
         },
         source(): string[] {
-            const stream_id = stream_data.get_stream_id(stream_name);
             return topics_seen_for(stream_id);
         },
         items: max_num_items,
@@ -1624,6 +1648,7 @@ export function initialize_topic_edit_typeahead(
             return "topic-edit-typeahead";
         },
         showOnClick: false,
+        shouldSuppressShowCallback: should_suppress_topic_typeahead,
     });
 }
 
@@ -1765,6 +1790,8 @@ export function initialize({
     };
     stream_message_topic_typeahead = new Typeahead(stream_message_typeahead_input, {
         dropup: true,
+        helpOnEmptyStrings: () => stream_data.is_topic_creation_disabled(compose_state.stream_id()),
+        showOnFocus: () => stream_data.is_topic_creation_disabled(compose_state.stream_id()),
         source(query: string): (UserPillData | string)[] {
             let people_candidates: UserPillData[] = [];
             if (query && query.length > 3) {
@@ -1866,6 +1893,7 @@ export function initialize({
             }
             return get_footer_html_for_topic_typeahead(compose_state.stream_id(), contains_dm);
         },
+        shouldSuppressShowCallback: should_suppress_topic_typeahead,
     });
 
     const private_message_typeahead_input: TypeaheadInputElement = {

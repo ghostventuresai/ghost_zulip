@@ -243,7 +243,7 @@ export class Typeahead<ItemType extends string | object> {
     // Used to clear tooltip instances attached to typeahead container.
     clear_typeahead_tooltip: (() => void) | undefined;
     closeInputFieldOnHide: (() => void) | undefined;
-    helpOnEmptyStrings: boolean;
+    helpOnEmptyStrings: () => boolean;
     tabIsEnter: boolean;
     stopAdvance: boolean;
     advanceKeys: string[];
@@ -259,12 +259,20 @@ export class Typeahead<ItemType extends string | object> {
     // Used to determine whether the typeahead should be shown,
     // when the user clicks anywhere on the input element.
     showOnClick: boolean;
+    // Used to determine whether the typeahead should be shown,
+    // when the input element gains focus.
+    showOnFocus: () => boolean;
     // Used for custom situations where we want to hide the typeahead
     // after selecting an option, instead of the default call to lookup().
     hideAfterSelect: () => boolean;
     hideOnEmptyAfterBackspace: boolean;
     // Used for adding a custom classname to the typeahead link.
     getCustomItemClassname: ((item: ItemType) => string) | undefined;
+    // Used to suppress showing the typeahead for specific queries. When
+    // provided and it returns true, the typeahead is hidden.
+    shouldSuppressShowCallback:
+        | ((query: string, items: ItemType[], input_element: TypeaheadInputElement) => boolean)
+        | undefined;
 
     constructor(input_element: TypeaheadInputElement, options: TypeaheadOptions<ItemType>) {
         this.input_element = input_element;
@@ -299,16 +307,23 @@ export class Typeahead<ItemType extends string | object> {
         this.advanceKeys = options.advanceKeys ?? [];
         this.closeInputFieldOnHide = options.closeInputFieldOnHide;
         this.tabIsEnter = options.tabIsEnter ?? true;
-        this.helpOnEmptyStrings = options.helpOnEmptyStrings ?? false;
+        const helpOnEmptyStrings = options.helpOnEmptyStrings ?? false;
+        this.helpOnEmptyStrings =
+            typeof helpOnEmptyStrings === "function"
+                ? helpOnEmptyStrings
+                : () => helpOnEmptyStrings;
         this.non_tippy_parent_element = options.non_tippy_parent_element;
         this.values = new WeakMap();
         this.requireHighlight = options.requireHighlight ?? true;
         this.shouldHighlightFirstResult = options.shouldHighlightFirstResult ?? (() => true);
         this.updateElementContent = options.updateElementContent ?? true;
         this.showOnClick = options.showOnClick ?? true;
+        const showOnFocus = options.showOnFocus ?? false;
+        this.showOnFocus = typeof showOnFocus === "function" ? showOnFocus : () => showOnFocus;
         this.hideAfterSelect = options.hideAfterSelect ?? (() => true);
         this.hideOnEmptyAfterBackspace = options.hideOnEmptyAfterBackspace ?? false;
         this.getCustomItemClassname = options.getCustomItemClassname;
+        this.shouldSuppressShowCallback = options.shouldSuppressShowCallback;
         this.listen();
     }
 
@@ -542,7 +557,7 @@ export class Typeahead<ItemType extends string | object> {
         // The force_lookup parameter allows specific code paths to override
         // the helpOnEmptyStrings configured for the typeahead element.
         if (
-            (!this.helpOnEmptyStrings || hideOnEmpty) &&
+            (!this.helpOnEmptyStrings() || hideOnEmpty) &&
             (!this.query || this.query.length < MIN_LENGTH) &&
             !force_lookup
         ) {
@@ -558,6 +573,10 @@ export class Typeahead<ItemType extends string | object> {
     }
 
     process(items: ItemType[]): this {
+        if (this.shouldSuppressShowCallback?.(this.query, items, this.input_element)) {
+            return this.shown ? this.hide() : this;
+        }
+
         const matching_items = $.grep(items, this.matcher(this.query));
 
         const final_items = this.sorter(matching_items, this.query);
@@ -674,6 +693,7 @@ export class Typeahead<ItemType extends string | object> {
             .on("keypress", this.keypress.bind(this))
             .on("keyup", this.keyup.bind(this))
             .on("click", this.element_click.bind(this))
+            .on("focus", this.element_focus.bind(this))
             .on("keydown", this.keydown.bind(this))
             .on("typeahead.refreshPosition", this.refreshPosition.bind(this));
 
@@ -694,7 +714,7 @@ export class Typeahead<ItemType extends string | object> {
     unlisten(): void {
         this.hide();
         this.$container.remove();
-        const events = ["blur", "keydown", "keyup", "keypress", "click"];
+        const events = ["blur", "keydown", "keyup", "keypress", "click", "focus"];
         for (const event of events) {
             $(this.input_element.$element).off(event);
         }
@@ -890,10 +910,27 @@ export class Typeahead<ItemType extends string | object> {
             return;
         }
 
+        if (this.shown && this.showOnFocus()) {
+            // When showOnFocus is enabled, the focus event that precedes
+            // this click already opened the menu, so skip the redundant
+            // lookup for the same gesture.
+            return;
+        }
+
         // Update / hide the typeahead menu if the user clicks anywhere
         // inside the typing area. This is important in textarea elements
         // such as the compose box where multiple typeahead can exist,
         // and we want to prevent misplaced typeahead insertion.
+        this.lookup(false);
+    }
+
+    element_focus(): void {
+        // The focus event also fires when we programmatically refocus the
+        // input (e.g. from blur()), so bail if the menu is already shown to
+        // avoid a redundant lookup.
+        if (this.shown || !this.showOnFocus()) {
+            return;
+        }
         this.lookup(false);
     }
 
@@ -949,7 +986,7 @@ type TypeaheadOptions<ItemType> = {
     closeInputFieldOnHide?: () => void;
     dropup?: boolean;
     footer_html?: (matching_items: ItemType[]) => string | false;
-    helpOnEmptyStrings?: boolean;
+    helpOnEmptyStrings?: boolean | (() => boolean);
     hideOnEmptyAfterBackspace?: boolean;
     matcher?: (query: string) => (item: ItemType) => boolean;
     on_escape?: () => void;
@@ -971,6 +1008,12 @@ type TypeaheadOptions<ItemType> = {
     shouldHighlightFirstResult?: () => boolean;
     updateElementContent?: boolean;
     showOnClick?: boolean;
+    showOnFocus?: boolean | (() => boolean);
     hideAfterSelect?: () => boolean;
     getCustomItemClassname?: (item: ItemType) => string;
+    shouldSuppressShowCallback?: (
+        query: string,
+        items: ItemType[],
+        input_element: TypeaheadInputElement,
+    ) => boolean;
 };
