@@ -6,13 +6,16 @@ import assert from "minimalistic-assert";
 import render_banner from "../templates/components/banner.hbs";
 import render_draft_table_body from "../templates/draft_table_body.hbs";
 import render_drafts_list from "../templates/drafts_list.hbs";
+import render_outbox_list from "../templates/outbox_list.hbs";
 
 import * as browser_history from "./browser_history.ts";
 import * as channel from "./channel.ts";
+import * as components from "./components.ts";
 import * as compose_actions from "./compose_actions.ts";
 import {show_copied_confirmation} from "./copied_tooltip.ts";
 import type {FormattedDraft, LocalStorageDraft} from "./drafts.ts";
 import * as drafts from "./drafts.ts";
+import * as echo from "./echo.ts";
 import {$t} from "./i18n.ts";
 import * as markdown from "./markdown.ts";
 import {message_render_response_schema} from "./message_store.ts";
@@ -26,6 +29,9 @@ import * as rendered_markdown from "./rendered_markdown.ts";
 import * as stream_data from "./stream_data.ts";
 import * as user_card_popover from "./user_card_popover.ts";
 import * as user_group_popover from "./user_group_popover.ts";
+
+type DraftTab = "drafts" | "outbox";
+let current_tab: DraftTab = "drafts";
 
 let draft_undo_delete_list: LocalStorageDraft[] = [];
 
@@ -140,13 +146,27 @@ function remove_drafts($draft_rows: JQuery): void {
         show_delete_banner();
     }
 
-    if ($("#drafts_table .overlay-message-row").length === 0) {
-        $("#drafts_table .no-drafts").show();
+    if ($(".drafts-tab-pane .overlay-message-row").length === 0) {
+        $(".no-drafts").show();
     }
     update_rendered_drafts(
-        $("#drafts-from-conversation .overlay-message-row").length > 0,
-        $("#other-drafts .overlay-message-row").length > 0,
+        $(".drafts-tab-pane #drafts-from-conversation .overlay-message-row").length > 0,
+        $(".drafts-tab-pane #other-drafts .overlay-message-row").length > 0,
     );
+}
+
+function cancel_outbox_messages($outbox_rows: JQuery): void {
+    // Cancellation is an intentional discard, so no undo list. The batched
+    // echo helper triggers exactly one rerender via the draft-update listener.
+    const draft_ids: string[] = [];
+    $outbox_rows.each(function () {
+        const draft_id = $(this).attr("data-draft-id")!;
+        draft_ids.push(draft_id);
+    });
+    if (draft_ids.length === 0) {
+        return;
+    }
+    echo.abort_messages_by_draft_ids(draft_ids);
 }
 
 function update_rendered_drafts(
@@ -168,9 +188,10 @@ function update_rendered_drafts(
 
 const keyboard_handling_context: messages_overlay_ui.Context = {
     get_items_ids() {
+        const container = current_tab === "outbox" ? ".outbox-tab-pane" : ".drafts-tab-pane";
         const draft_ids: string[] = [];
         for (const row of document.querySelectorAll<HTMLElement>(
-            "#drafts_table .overlay-message-row",
+            `#drafts_table ${container} .overlay-message-row`,
         )) {
             const id = row.dataset["draftId"];
             assert(id !== undefined);
@@ -179,36 +200,36 @@ const keyboard_handling_context: messages_overlay_ui.Context = {
         return draft_ids;
     },
     on_enter() {
-        // This handles when pressing Enter while looking at drafts.
-        // It restores draft that is focused.
         const draft_id_arrow = this.get_items_ids();
-
         if (draft_id_arrow.length === 0) {
-            // Do nothing if there are no drafts.
             return;
         }
-
-        const focused_draft_id = messages_overlay_ui.get_focused_element_id(this);
-        if (focused_draft_id !== undefined) {
-            restore_draft(focused_draft_id);
+        const draft_id = messages_overlay_ui.get_focused_element_id(this) ?? draft_id_arrow.at(0);
+        assert(draft_id !== undefined);
+        if (current_tab === "outbox") {
+            messages_overlay_ui.focus_on_sibling_element(this);
+            echo.resend_message_by_draft_id(draft_id);
         } else {
-            const first_draft = draft_id_arrow.at(0);
-            assert(first_draft !== undefined);
-            restore_draft(first_draft);
+            restore_draft(draft_id);
         }
     },
     on_delete() {
-        // Allows user to delete drafts with Backspace
         const focused_element_id = messages_overlay_ui.get_focused_element_id(this);
         if (focused_element_id === undefined) {
             return;
         }
         const $focused_row = messages_overlay_ui.row_with_focus(this);
         messages_overlay_ui.focus_on_sibling_element(this);
-        remove_drafts($focused_row);
+        if (current_tab === "outbox") {
+            cancel_outbox_messages($focused_row);
+        } else {
+            remove_drafts($focused_row);
+        }
     },
     items_container_selector: "drafts-container",
-    items_list_selector: "drafts-list",
+    get items_list_selector(): string {
+        return current_tab === "outbox" ? "outbox-list" : "drafts-list";
+    },
     row_item_selector: "draft-message-row",
     box_item_selector: "draft-message-info-box",
     id_attribute_name: "data-draft-id",
@@ -253,17 +274,85 @@ function get_formatted_drafts_data(): {
     narrow_drafts: FormattedDraft[];
     other_drafts: FormattedDraft[];
     narrow_drafts_header: string;
+    outbox_drafts: FormattedDraft[];
 } {
     const all_drafts = drafts.draft_model.get();
-    const narrow_drafts_raw = drafts.filter_drafts_by_compose_box_and_recipient(all_drafts);
+    const outbox_raw: Record<string, LocalStorageDraft> = {};
+    const regular_raw: Record<string, LocalStorageDraft> = {};
+    for (const [id, draft] of Object.entries(all_drafts)) {
+        if (!draft.is_sending_saving) {
+            regular_raw[id] = draft;
+            continue;
+        }
+        const echo_status = echo.get_local_echo_status_for_draft(id);
+        if (echo_status === "failed") {
+            outbox_raw[id] = draft;
+        } else if (echo_status === "none") {
+            regular_raw[id] = {...draft, is_sending_saving: false};
+        }
+    }
+
+    const narrow_drafts_raw = drafts.filter_drafts_by_compose_box_and_recipient(regular_raw);
     const other_drafts_raw = _.pick(
-        all_drafts,
-        _.difference(Object.keys(all_drafts), Object.keys(narrow_drafts_raw)),
+        regular_raw,
+        _.difference(Object.keys(regular_raw), Object.keys(narrow_drafts_raw)),
     );
     const narrow_drafts = format_drafts(narrow_drafts_raw);
     const other_drafts = format_drafts(other_drafts_raw);
+    const outbox_drafts = format_drafts(outbox_raw);
     const narrow_drafts_header = get_header_for_narrow_drafts();
-    return {narrow_drafts, other_drafts, narrow_drafts_header};
+    return {narrow_drafts, other_drafts, narrow_drafts_header, outbox_drafts};
+}
+
+function render_tab_switcher(draft_count: number, outbox_count: number): void {
+    const $container = $("#draft-overlay-tab-switcher");
+    $container.empty();
+
+    if (outbox_count === 0) {
+        return;
+    }
+
+    const toggler = components.toggle({
+        html_class: "draft-overlay-tab-switcher",
+        values: [
+            {
+                label: $t({defaultMessage: "Drafts ({draft_count})"}, {draft_count}),
+                key: "drafts",
+            },
+            {
+                label: $t({defaultMessage: "Outbox ({outbox_count})"}, {outbox_count}),
+                key: "outbox",
+            },
+        ],
+        callback(_label, key) {
+            if (key === "drafts" || key === "outbox") {
+                current_tab = key;
+            }
+            update_tab_visibility();
+        },
+        selected: current_tab === "outbox" ? 1 : 0,
+    });
+
+    const $toggler_component = toggler.get();
+    $container.append($toggler_component);
+}
+
+function update_tab_visibility(): void {
+    if (current_tab === "drafts") {
+        $(".drafts-tab-pane").show();
+        $(".outbox-tab-pane").hide();
+        $(".delete-drafts-group").show();
+        $(".outbox-actions-group").hide();
+        $(".drafts-instruction-note").show();
+        $(".outbox-instruction-note").hide();
+    } else {
+        $(".drafts-tab-pane").hide();
+        $(".outbox-tab-pane").show();
+        $(".delete-drafts-group").hide();
+        $(".outbox-actions-group").show();
+        $(".drafts-instruction-note").hide();
+        $(".outbox-instruction-note").show();
+    }
 }
 
 function fetch_server_rendered_drafts(formatted_drafts: FormattedDraft[]): void {
@@ -301,14 +390,17 @@ function render_widgets(
     narrow_drafts: FormattedDraft[],
     other_drafts: FormattedDraft[],
     narrow_drafts_header: string,
+    outbox_drafts: FormattedDraft[],
 ): void {
     const $drafts_table = $("#drafts_table");
-    if ($(".drafts-list").length === 0) {
+    const is_first_render = $(".drafts-list").length === 0;
+    if (is_first_render) {
         const rendered = render_draft_table_body({
             context: {
                 narrow_drafts_header,
                 narrow_drafts,
                 other_drafts,
+                outbox_drafts,
             },
         });
         $drafts_table.append($(rendered));
@@ -319,10 +411,15 @@ function render_widgets(
             other_drafts,
         });
         $(".drafts-list").replaceWith($(rendered));
+        const rendered_outbox = render_outbox_list({outbox_drafts});
+        $(".outbox-list").replaceWith($(rendered_outbox));
     }
-    if ($("#drafts_table .overlay-message-row").length > 0) {
-        $("#drafts_table .no-drafts").hide();
-        // Update possible dynamic elements.
+    const draft_count = narrow_drafts.length + other_drafts.length;
+    render_tab_switcher(draft_count, outbox_drafts.length);
+    update_tab_visibility();
+    if ($(".drafts-tab-pane .overlay-message-row").length > 0) {
+        $(".no-drafts").hide();
+        // .restore-overlay-message is only on regular drafts (see draft.hbs).
         const $rendered_drafts = $drafts_table.find(
             ".message_content.rendered_markdown.restore-overlay-message",
         );
@@ -330,9 +427,22 @@ function render_widgets(
             rendered_markdown.update_elements($(this));
         });
     }
+    if ($(".outbox-tab-pane .overlay-message-row").length > 0) {
+        $(".no-outbox-messages").hide();
+        // Update possible dynamic elements.
+        $drafts_table.find(".outbox-tab-pane .message_content.rendered_markdown").each(function () {
+            rendered_markdown.update_elements($(this));
+        });
+    } else {
+        $(".no-outbox-messages").show();
+    }
     update_rendered_drafts(narrow_drafts.length > 0, other_drafts.length > 0);
     update_bulk_delete_ui();
-    fetch_server_rendered_drafts([...narrow_drafts, ...other_drafts]);
+    update_bulk_outbox_ui();
+    if (is_first_render) {
+        // Skip on rerender to avoid re-fetching for every draft model change.
+        fetch_server_rendered_drafts([...narrow_drafts, ...other_drafts]);
+    }
 }
 
 function setup_event_handlers(): void {
@@ -396,19 +506,23 @@ function setup_event_handlers(): void {
         update_bulk_delete_ui();
     });
 
-    new ClipboardJS("#drafts_table .overlay_message_controls .copy-overlay-message", {
-        text(trigger): string {
-            const draft_id = $(trigger).attr("data-draft-id")!;
-            const draft = drafts.draft_model.getDraft(draft_id);
-            if (!draft) {
-                return "";
-            }
-            return draft.content ?? "";
-        },
-    }).on("success", (e) => {
-        show_copied_confirmation(e.trigger, {
-            show_check_icon: true,
-        });
+    $("#drafts_table .outbox-resend-message").on("click", function (e) {
+        e.stopPropagation();
+        const $row = $(this).closest(".overlay-message-row");
+        const draft_id = $row.attr("data-draft-id")!;
+        echo.resend_message_by_draft_id(draft_id);
+    });
+
+    $("#drafts_table .outbox-cancel-message").on("click", function (e) {
+        e.stopPropagation();
+        const $row = $(this).closest(".overlay-message-row");
+        cancel_outbox_messages($row);
+    });
+
+    $("#drafts_table .outbox-selection-checkbox").on("click", (e) => {
+        const is_checked = is_checkbox_icon_checked($(e.target));
+        toggle_checkbox_icon_state($(e.target), !is_checked);
+        update_bulk_outbox_ui();
     });
 }
 
@@ -432,19 +546,111 @@ function setup_bulk_actions_handlers(): void {
         remove_drafts($selected_rows);
         update_bulk_delete_ui();
     });
+
+    $(".select-outbox-button").on("click", (e) => {
+        e.preventDefault();
+        const $unchecked = $(".outbox-selection-checkbox").filter(function () {
+            return !is_checkbox_icon_checked($(this));
+        });
+        const check_all = $unchecked.length > 0;
+        $(".outbox-selection-checkbox").each(function () {
+            toggle_checkbox_icon_state($(this), check_all);
+        });
+        update_bulk_outbox_ui();
+    });
+
+    $(".resend-selected-outbox-button").on("click", function () {
+        const $btn = $(this);
+        if ($btn.is(":disabled")) {
+            return;
+        }
+        // Disable during the synchronous loop to suppress duplicate clicks.
+        $btn.prop("disabled", true);
+        // Collect ids first so DOM removals don't affect iteration.
+        const draft_ids: string[] = [];
+        $(".outbox-list")
+            .find(".outbox-selection-checkbox.fa-check-square")
+            .closest(".overlay-message-row")
+            .each(function () {
+                draft_ids.push($(this).attr("data-draft-id")!);
+            });
+        for (const draft_id of draft_ids) {
+            echo.resend_message_by_draft_id(draft_id);
+        }
+        // Re-enable so the user can retry if the resends fail. Successful
+        // resends remove their checkboxes on the next rerender.
+        update_bulk_outbox_ui();
+    });
+
+    $(".cancel-selected-outbox-button").on("click", () => {
+        const $selected_rows = $(".outbox-list")
+            .find(".outbox-selection-checkbox.fa-check-square")
+            .closest(".overlay-message-row");
+        cancel_outbox_messages($selected_rows);
+    });
+}
+
+function update_bulk_action_ui({
+    checkbox_selector,
+    select_button_selector,
+    action_button_selectors,
+}: {
+    checkbox_selector: string;
+    select_button_selector: string;
+    action_button_selectors: string[];
+}): void {
+    const $checkboxes = $(checkbox_selector);
+    const $checked = $checkboxes.filter(function () {
+        return is_checkbox_icon_checked($(this));
+    });
+    const $unchecked = $checkboxes.filter(function () {
+        return !is_checkbox_icon_checked($(this));
+    });
+    const $select_button = $(select_button_selector);
+    const $select_indicator = $(`${select_button_selector} .select-state-indicator`);
+    const $action_buttons = $(action_button_selectors.join(","));
+
+    if ($checked.length > 0) {
+        $action_buttons.prop("disabled", false);
+        toggle_checkbox_icon_state($select_indicator, $unchecked.length === 0);
+    } else if ($unchecked.length > 0) {
+        $select_button.show();
+        $action_buttons.show().prop("disabled", true);
+        toggle_checkbox_icon_state($select_indicator, false);
+    } else {
+        $select_button.hide();
+        $action_buttons.hide();
+    }
+}
+
+export function update_bulk_outbox_ui(): void {
+    update_bulk_action_ui({
+        checkbox_selector: ".outbox-selection-checkbox",
+        select_button_selector: ".select-outbox-button",
+        action_button_selectors: [
+            ".resend-selected-outbox-button",
+            ".cancel-selected-outbox-button",
+        ],
+    });
 }
 
 function rerender_drafts(): void {
-    const {narrow_drafts, other_drafts, narrow_drafts_header} = get_formatted_drafts_data();
-    render_widgets(narrow_drafts, other_drafts, narrow_drafts_header);
+    const {narrow_drafts, other_drafts, narrow_drafts_header, outbox_drafts} =
+        get_formatted_drafts_data();
+    if (current_tab === "outbox" && outbox_drafts.length === 0) {
+        current_tab = "drafts";
+    }
+    render_widgets(narrow_drafts, other_drafts, narrow_drafts_header, outbox_drafts);
     setup_event_handlers();
 }
 
 export function launch(): void {
-    const {narrow_drafts, other_drafts, narrow_drafts_header} = get_formatted_drafts_data();
+    current_tab = "drafts";
+    const {narrow_drafts, other_drafts, narrow_drafts_header, outbox_drafts} =
+        get_formatted_drafts_data();
 
     $("#drafts_table").empty();
-    render_widgets(narrow_drafts, other_drafts, narrow_drafts_header);
+    render_widgets(narrow_drafts, other_drafts, narrow_drafts_header, outbox_drafts);
 
     // We need to force a style calculation on the newly created
     // element in order for the CSS transition to take effect.
@@ -466,35 +672,15 @@ export function launch(): void {
     }
     setup_event_handlers();
     setup_bulk_actions_handlers();
+    drafts.set_draft_update_listener(rerender_drafts);
 }
 
 export function update_bulk_delete_ui(): void {
-    const $unchecked_checkboxes = $(".draft-selection-checkbox").filter(function () {
-        return !is_checkbox_icon_checked($(this));
+    update_bulk_action_ui({
+        checkbox_selector: ".draft-selection-checkbox",
+        select_button_selector: ".select-drafts-button",
+        action_button_selectors: [".delete-selected-drafts-button"],
     });
-    const $checked_checkboxes = $(".draft-selection-checkbox").filter(function () {
-        return is_checkbox_icon_checked($(this));
-    });
-    const $select_drafts_button = $(".select-drafts-button");
-    const $select_state_indicator = $(".select-drafts-button .select-state-indicator");
-    const $delete_selected_drafts_button = $(".delete-selected-drafts-button");
-
-    if ($checked_checkboxes.length > 0) {
-        $delete_selected_drafts_button.prop("disabled", false);
-        if ($unchecked_checkboxes.length === 0) {
-            toggle_checkbox_icon_state($select_state_indicator, true);
-        } else {
-            toggle_checkbox_icon_state($select_state_indicator, false);
-        }
-    } else {
-        if ($unchecked_checkboxes.length > 0) {
-            toggle_checkbox_icon_state($select_state_indicator, false);
-            $delete_selected_drafts_button.prop("disabled", true);
-        } else {
-            $select_drafts_button.hide();
-            $delete_selected_drafts_button.hide();
-        }
-    }
 }
 
 export function open_overlay(): void {
@@ -506,6 +692,7 @@ export function open_overlay(): void {
             browser_history.exit_overlay();
             drafts.sync_count();
             draft_undo_delete_list = [];
+            drafts.set_draft_update_listener(undefined);
         },
     });
 }
@@ -524,6 +711,21 @@ export function toggle_checkbox_icon_state($checkbox: JQuery, checked: boolean):
 }
 
 export function initialize(): void {
+    new ClipboardJS("#drafts_table .overlay_message_controls .copy-overlay-message", {
+        text(trigger): string {
+            const draft_id = $(trigger).attr("data-draft-id")!;
+            const draft = drafts.draft_model.getDraft(draft_id);
+            if (!draft) {
+                return "";
+            }
+            return draft.content ?? "";
+        },
+    }).on("success", (e) => {
+        show_copied_confirmation(e.trigger, {
+            show_check_icon: true,
+        });
+    });
+
     $("body").on("focus", "#drafts_table .overlay-message-info-box", function (this: HTMLElement) {
         messages_overlay_ui.activate_element(this, keyboard_handling_context);
     });
