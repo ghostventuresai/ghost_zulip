@@ -1,6 +1,7 @@
 import ClipboardJS from "clipboard";
 import {isValid, parseISO} from "date-fns";
 import $ from "jquery";
+import _ from "lodash";
 import assert from "minimalistic-assert";
 
 import render_channel_message_link from "../templates/channel_message_link.hbs";
@@ -11,6 +12,7 @@ import render_markdown_timestamp from "../templates/markdown_timestamp.hbs";
 import render_mention_content_wrapper from "../templates/mention_content_wrapper.hbs";
 import render_topic_link from "../templates/topic_link.hbs";
 
+import * as alert_words from "./alert_words.ts";
 import * as blueslip from "./blueslip.ts";
 import {show_copied_confirmation} from "./copied_tooltip.ts";
 import * as hash_util from "./hash_util.ts";
@@ -119,6 +121,7 @@ export function set_name_in_mention_element(
 }
 
 export const update_elements = ($content: JQuery): void => {
+    let message: Message | undefined;
     // Set the rtl class if the text has an rtl direction
     if (rtl.get_direction($content.text()) === "rtl") {
         $content.addClass("rtl");
@@ -144,7 +147,7 @@ export const update_elements = ($content: JQuery): void => {
     // personal and stream wildcard mentions
     $content.find(".user-mention").each(function (): void {
         const user_id = get_user_id_for_mention_button(this);
-        const message = get_message_for_message_content($content);
+        message ??= get_message_for_message_content($content);
         const user_is_bot =
             user_id !== undefined && user_id !== "*" && people.is_valid_bot_user(user_id);
         // We give special highlights to the mention buttons
@@ -185,7 +188,7 @@ export const update_elements = ($content: JQuery): void => {
     });
 
     $content.find(".topic-mention").each(function (): void {
-        const message = get_message_for_message_content($content);
+        message ??= get_message_for_message_content($content);
 
         if (message?.topic_wildcard_mentioned) {
             $(this).addClass("user-mention-me");
@@ -250,10 +253,14 @@ export const update_elements = ($content: JQuery): void => {
             // but we are doing so currently.
             const topic_name = channel_topic.topic_name;
             assert(topic_name !== undefined);
-            const topic_display_name = util.get_final_topic_display_name(topic_name);
+            let topic_display_name = _.escape(util.get_final_topic_display_name(topic_name));
+            message ??= get_message_for_message_content($content);
+            if (message?.alerted) {
+                topic_display_name = alert_words.highlight_alert_words(topic_display_name);
+            }
             const context = {
                 channel_name: sub.name,
-                topic_display_name,
+                topic_display_name_html: topic_display_name,
                 is_empty_string_topic: topic_name === "",
                 href: narrow_url,
             };
