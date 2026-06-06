@@ -1,3 +1,47 @@
+"""Stripe billing tests.
+
+Record-and-replay fixture harness: ``mock_stripe`` intercepts every
+``stripe.*`` call and either reads a saved JSON fixture (default,
+offline) or hits the real Stripe test network (when
+``--generate-stripe-fixtures`` is passed).  Fixtures live in
+``corporate/tests/stripe_fixtures/``, one file per call, named
+``<test>--<Class>.<method>.<call_count>.json``
+(e.g. ``upgrade_by_card--Customer.create.1.json``).
+
+Two special cases keep ``Event.list`` fixtures stable across regens
+even though Stripe's view of "recent events" changes every run:
+
+- ``StripeTestCase.pin_event_cursor`` returns the id of Stripe's
+  most-recent event, used as the ``ending_before`` cursor for the
+  next ``send_stripe_webhook_events`` poll.  In regen it bypasses the
+  mock and calls Stripe directly (no fixture saved -- the response is
+  randomized).  In replay it returns a sentinel id; the mocked
+  ``Event.list`` ignores ``ending_before``.
+- ``send_stripe_webhook_events`` runs a cursor-stable polling loop in
+  regen, accumulates the union of events seen across the run, keeps
+  only ``HANDLED_STRIPE_EVENT_TYPES`` (matching the webhook view's
+  dispatcher), and writes one canonical fixture per polling run.
+  Replay reads that fixture once and delivers every event in it.
+
+After each test, ``normalize_fixture_data`` rewrites every saved
+fixture in place to collapse per-run variance (ids, timestamps, uuids,
+etc.) so re-running regen produces zero diff.  See
+``FIXTURE_NORMALIZE_REAL_TIMESTAMP_RE`` for how Stripe-generated
+timestamps are distinguished from test-supplied 2012 ones.  Prior-test
+events Stripe finalizes after our cursor pin are dropped at normalize
+time: their ``data.object.customer`` matches ``cus_UNRECORDED``
+(no recorded ``Customer.create``) while our test's customer matches
+the fixture file name.
+
+To regenerate fixtures for a single test::
+
+    ./tools/test-backend --generate-stripe-fixtures \\
+        corporate.tests.test_stripe.StripeTest.test_foo
+
+Requires ``stripe_secret_key`` for a Stripe sandbox account set in
+``zproject/dev-secrets.conf``.
+"""
+
 import itertools
 import json
 import operator
@@ -6,12 +50,13 @@ import re
 import sys
 import typing
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from functools import wraps
-from time import sleep
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any, Literal, Optional, TypeVar, cast
 from unittest import mock
 from unittest.mock import MagicMock, Mock, patch
@@ -117,6 +162,11 @@ ReturnT = TypeVar("ReturnT")
 
 STRIPE_FIXTURES_DIR = "corporate/tests/stripe_fixtures"
 
+# Match Unix timestamps in the 1500000000..1999999999 range (approximately
+# 2017-07-14 through 2033-05-18) for Stripe "real-world" timestamps in
+# fixtures we generate for tests.
+FIXTURE_NORMALIZE_REAL_TIMESTAMP_RE = r": (1[5-9][0-9]{8})(?![0-9-])"
+
 
 def stripe_fixture_path(
     decorated_function_name: str, mocked_function_name: str, call_count: int
@@ -133,11 +183,27 @@ def stripe_fixture_path(
 def fixture_files_for_function(decorated_function: CallableT) -> list[str]:  # nocoverage
     decorated_function_name = decorated_function.__name__
     decorated_function_name = decorated_function_name.removeprefix("test_")
-    return sorted(
+
+    def call_order_key(filename: str) -> tuple[str, int]:
+        # Filenames look like `upgrade_by_card--Customer.create.10.json`,
+        # e.g., `<test>--<class>.<method>.<call_count>.json`. Split the
+        # filename strings and sort such that a call_count of 2 comes
+        # before 10, matching regen order.
+        stem = filename[: -len(".json")]
+        prefix, _, call_count = stem.rpartition(".")
+        return (prefix, int(call_count))
+
+    return [
         f"{STRIPE_FIXTURES_DIR}/{f}"
-        for f in os.listdir(STRIPE_FIXTURES_DIR)
-        if f.startswith(decorated_function_name + "--")
-    )
+        for f in sorted(
+            (
+                f
+                for f in os.listdir(STRIPE_FIXTURES_DIR)
+                if f.startswith(decorated_function_name + "--")
+            ),
+            key=call_order_key,
+        )
+    ]
 
 
 def generate_and_save_stripe_fixture(
@@ -151,8 +217,7 @@ def generate_and_save_stripe_fixture(
             decorated_function_name, mocked_function_name, mock.call_count
         )
         try:
-            with responses.RequestsMock() as request_mock:
-                request_mock.add_passthru("https://api.stripe.com")
+            with _allow_stripe_api_passthru():
                 # Talk to Stripe
                 stripe_object = mocked_function(*args, **kwargs)
         except stripe.StripeError as e:
@@ -165,8 +230,19 @@ def generate_and_save_stripe_fixture(
                     assert e.json_body is not None
                     # Convert e.json_body to be a JSON string, since that's what stripe expects.
                     error_dict["http_body"] = json.dumps(e.json_body)
+                # vars(e) includes a stripe.ErrorObject, which is a StripeObject subclass that
+                # json.dumps doesn't know how to serialize. Since read_stripe_fixture only
+                # consumes http_body, http_status and headers for StripeError test fixtures,
+                # coercing the rest to strings via `default=str` is safe.
                 f.write(
-                    json.dumps(error_dict, indent=2, separators=(",", ": "), sort_keys=True) + "\n"
+                    json.dumps(
+                        error_dict,
+                        indent=2,
+                        separators=(",", ": "),
+                        sort_keys=True,
+                        default=str,
+                    )
+                    + "\n"
                 )
             raise
         with open(fixture_path, "w") as f:
@@ -207,7 +283,7 @@ def delete_fixture_data(decorated_function: CallableT) -> None:  # nocoverage
 
 
 def normalize_fixture_data(
-    decorated_function: CallableT, tested_timestamp_fields: Sequence[str] = []
+    decorated_function: CallableT, zulip_realm_uuid: str
 ) -> None:  # nocoverage
     # stripe ids are all of the form cus_D7OT2jf5YAtZQ2
     id_lengths = [
@@ -250,7 +326,6 @@ def normalize_fixture_data(
         r'"fingerprint": "[A-Za-z0-9]{16}"': '"fingerprint": "NORMALIZED"',
         r'"number": "[A-Za-z0-9]{7,8}-[A-Za-z0-9]{4}"': '"number": "NORMALIZED"',
         r'"address": "[A-Za-z0-9]{9}-test_[A-Za-z0-9]{12}"': '"address": "000000000-test_NORMALIZED"',
-        r'"client_secret": "[\w]+"': '"client_secret": "NORMALIZED"',
         r'"url": "https://billing.stripe.com/p/session/test_([\w]+)"': "NORMALIZED",
         r'"url": "https://checkout.stripe.com/c/pay/cs_test_([\w#%]+)"': "NORMALIZED",
         r'"receipt_url": "https://pay.stripe.com/receipts/invoices/([\w-]+)\?s=[\w]+"': "NORMALIZED",
@@ -260,24 +335,26 @@ def normalize_fixture_data(
         # Don't use (..) notation, since the matched strings may be small integers that will also match
         # elsewhere in the file
         r'"realm_id": "[0-9]+"': '"realm_id": "1"',
-        r'"account_name": "[\w\s]+"': '"account_name": "NORMALIZED"',
+        r'"account_name": "[^"]+"': '"account_name": "NORMALIZED"',
     }
 
-    # We'll replace cus_D7OT2jf5YAtZQ2 with something like cus_NORMALIZED0001
+    # Customer ids whose ``Customer.create`` we never recorded get the
+    # ``cus_UNRECORDED`` suffix; the ``Event.list`` drop check below
+    # uses that exact suffix to filter prior-test customers' webhook
+    # events.  Other id placeholders use a generic
+    # ``<prefix>_NORMALIZED`` -- no load-bearing meaning, just a
+    # "this id was redacted" marker.  Customer ids we did record are
+    # re-replaced with their fixture filename by the ``"id":`` pass
+    # above.  We'll replace e.g. ``cus_D7OT2jf5YAtZQ2`` with
+    # ``cus_UNRECORDED`` and ``txn_xxx`` with ``txn_NORMALIZED``.
     pattern_translations.update(
         {
-            rf"{prefix}_[A-Za-z0-9]{{{length}}}": f"{prefix}_NORMALIZED"
+            rf"{prefix}_[A-Za-z0-9]{{{length}}}": (
+                f"{prefix}_UNRECORDED" if prefix == "cus" else f"{prefix}_NORMALIZED"
+            )
             for prefix, length in id_lengths
         }
     )
-    # Normalizing across all timestamps still causes a lot of variance run to run, which is
-    # why we're doing something a bit more complicated
-    for i, timestamp_field in enumerate(tested_timestamp_fields):
-        # Don't use (..) notation, since the matched timestamp can easily appear in other fields
-        pattern_translations[rf'"{timestamp_field}": 1[5-9][0-9]{{8}}(?![0-9-])'] = (
-            f'"{timestamp_field}": {1000000000 + i}'
-        )
-
     normalized_values: dict[str, dict[str, str]] = {pattern: {} for pattern in pattern_translations}
     for fixture_file in fixture_files_for_function(decorated_function):
         with open(fixture_file) as f:
@@ -290,21 +367,105 @@ def normalize_fixture_data(
                         normalized_values[pattern][match] = fixture_file.split("/")[-1]
                     else:
                         normalized_values[pattern][match] = translation
-                file_content = file_content.replace(match, normalized_values[pattern][match])
+            # Sweep every mapping this pattern has accumulated so far --
+            # including ones registered while normalizing an earlier
+            # fixture -- not just the matches ``findall`` returned for
+            # this file.  Stripe ids leak across files: ``cus_XYZ`` is
+            # an ``"id"`` value in ``Customer.create`` and a
+            # ``"customer"`` value in every event referencing it.
+            for original, normalized in normalized_values[pattern].items():
+                file_content = file_content.replace(original, normalized)
         file_content = re.sub(r'(?<="risk_score": )(\d+)', "0", file_content)
         file_content = re.sub(r'(?<="times_redeemed": )(\d+)', "0", file_content)
         file_content = re.sub(
-            r'(?<="idempotency_key": )"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"',
-            '"00000000-0000-0000-0000-000000000000"',
+            r'"authorization_code": "[0-9]+"', '"authorization_code": "000000"', file_content
+        )
+        file_content = re.sub(
+            r'"network_transaction_id": "[0-9]+"',
+            '"network_transaction_id": "000000000000000"',
             file_content,
         )
+        # Idempotency keys appear as a lowercase JSON field ("idempotency_key") and
+        # as a response-header field ("Idempotency-Key"). Stripe assigns a fresh
+        # uuid for both on every call.
+        file_content = re.sub(
+            r'(?<=")(idempotency_key|Idempotency-Key)": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"',
+            r'\1": "00000000-0000-0000-0000-000000000000"',
+            file_content,
+        )
+        # client_secret fields appear both at the JSON top-level of fixtures and
+        # inside doubly-escaped strings in error fixtures. Match both forms.
+        file_content = re.sub(
+            r'(\\?")client_secret(\\?": \\?")[^"\\]+(\\?")',
+            r"\1client_secret\2NORMALIZED\3",
+            file_content,
+        )
+        # Stripe's CSP / Reporting headers carry a per-response random
+        # ``?q=<token>`` that's unrelated to anything we test.
+        file_content = re.sub(r"\?q=[\w-]+", "?q=NORMALIZED", file_content)
+        # Stripe's ``Report-To`` response header carries an embedded
+        # JSON document as a string value. The escaped ``\":[`` inside
+        # that string trips the JSON space-after-colon lint rule in
+        # ``tools/linter_lib/custom_check.py``, which is regex-based
+        # and unaware of string boundaries. The value has no test
+        # relevance, so collapse it to a placeholder.
+        file_content = re.sub(r'(?<="Report-To": )".*"', '"NORMALIZED"', file_content)
+        # The ``webhooks_delivered_at`` field is null or a Unix timestamp,
+        # depending on when Stripe finishes delivering webhooks. We handle
+        # this race in fixture generation by normalizing on null.
+        file_content = re.sub(
+            r'"webhooks_delivered_at": [0-9]+', '"webhooks_delivered_at": null', file_content
+        )
+        # The ``pending_webhooks`` field ticks down as Stripe delivers
+        # webhooks. We handle this inconsistency in fixture generation by
+        # normalizing on 0.
+        file_content = re.sub(r'"pending_webhooks": [0-9]+', '"pending_webhooks": 0', file_content)
         # Dates
         file_content = re.sub(r'(?<="Date": )"(.* GMT)"', '"NORMALIZED DATETIME"', file_content)
         file_content = re.sub(r"[0-3]\d [A-Z][a-z]{2} 20[1-2]\d", "NORMALIZED DATE", file_content)
         # IP addresses
         file_content = re.sub(r'"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}"', '"0.0.0.0"', file_content)
-        # All timestamps not in tested_timestamp_fields
-        file_content = re.sub(r": (1[5-9][0-9]{8})(?![0-9-])", ": 1000000000", file_content)
+        # ``Realm.uuid`` is a per-provision ``uuid4()``; through
+        # ``RemoteRealm.uuid`` it ends up in self-hosted-billing URLs
+        # (``/realm/<uuid>/...``), ``metadata.remote_realm_uuid``, and
+        # the customer ``description`` (``RemoteRealm.__str__`` formats
+        # ``"<host> <uuid[:12]>"``).  Without normalization, re-provisioning
+        # the test DB rotates that uuid and rewrites every remote-realm
+        # fixture.  Replace both forms with fixed placeholders so the
+        # fixture content stays stable across provisions.
+        file_content = file_content.replace(
+            zulip_realm_uuid, "00000000-0000-0000-0000-000000000000"
+        )
+        file_content = file_content.replace(zulip_realm_uuid[:12], "00000000-000")
+        # Unix timestamps
+        file_content = re.sub(FIXTURE_NORMALIZE_REAL_TIMESTAMP_RE, ": 1000000000", file_content)
+
+        # Stripe returns events with the same ``created`` second in
+        # non-deterministic order across runs.  Sort the ``data`` array
+        # by normalized-event content so the fixture is byte-stable.
+        # Drop any event whose ``data.object.customer`` is
+        # ``cus_UNRECORDED`` -- the id catch-all stamps that placeholder
+        # on any customer we never recorded a ``Customer.create`` for,
+        # which for ``Event.list`` means a prior-test customer Stripe
+        # finalized a webhook for after we anchored our cursor (and the
+        # count of such leaked events varies regen to regen).  Our own
+        # customer is re-replaced with the file-name string by the
+        # ``"id":`` pass (because its id appeared as ``"id":`` in
+        # ``Customer.create.<n>.json``), so the check unambiguously
+        # distinguishes the two.
+        if re.search(r"--Event\.list\.\d+\.json$", fixture_file):
+            fixture_data = json.loads(file_content)
+            fixture_data["data"] = sorted(
+                (
+                    e
+                    for e in fixture_data["data"]
+                    if not (e.get("data", {}).get("object") or {})
+                    .get("customer", "")
+                    .endswith("_UNRECORDED")
+                ),
+                key=lambda e: json.dumps(e, sort_keys=True),
+            )
+            file_content = json.dumps(fixture_data, indent=2, sort_keys=True) + "\n"
 
         with open(fixture_file, "w") as f:
             f.write(file_content)
@@ -356,7 +517,7 @@ MOCKED_STRIPE_FUNCTION_NAMES = [
 
 
 def mock_stripe(
-    tested_timestamp_fields: Sequence[str] = [], generate: bool = settings.GENERATE_STRIPE_FIXTURES
+    generate: bool = settings.GENERATE_STRIPE_FIXTURES,
 ) -> Callable[[Callable[ParamT, ReturnT]], Callable[ParamT, ReturnT]]:
     def _mock_stripe(decorated_function: Callable[ParamT, ReturnT]) -> Callable[ParamT, ReturnT]:
         generate_fixture = generate
@@ -380,8 +541,15 @@ def mock_stripe(
         def wrapped(*args: ParamT.args, **kwargs: ParamT.kwargs) -> ReturnT:
             if generate_fixture:  # nocoverage
                 delete_fixture_data(decorated_function)
+                # Capture before the test runs: a test that hits a
+                # BillingError leaves the transaction in a broken state
+                # ("You can't execute queries until the end of the
+                # 'atomic' block"), which would block the ORM lookup
+                # ``normalize_fixture_data`` does to find the value to
+                # substitute.
+                zulip_realm_uuid = str(get_realm("zulip").uuid)
                 val = decorated_function(*args, **kwargs)
-                normalize_fixture_data(decorated_function, tested_timestamp_fields)
+                normalize_fixture_data(decorated_function, zulip_realm_uuid)
                 return val
             else:
                 return decorated_function(*args, **kwargs)
@@ -391,10 +559,44 @@ def mock_stripe(
     return _mock_stripe
 
 
+# Stripe event types that ``corporate/views/webhook.py`` actually
+# dispatches on.  Everything else is a 200-no-op for the webhook view,
+# and the per-event cardinality of those unhandled types
+# (``invoice.updated`` in particular) drifts regen to regen as Stripe's
+# internal invoice state machine churns -- including them in fixtures
+# makes ``Event.list`` non-byte-stable.  Drop them at the polling
+# source so fixtures contain exactly what's load-bearing.
+HANDLED_STRIPE_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "checkout.session.completed",
+        "invoice.paid",
+    }
+)
+
+
+# Captured at module load before ``mock_stripe`` installs any patch, so
+# ``pin_event_cursor`` and the regen polling loop can call the real
+# ``Event.list`` without advancing the per-call fixture count.
+_REAL_STRIPE_EVENT_LIST = stripe.Event.list
+
+
+@contextmanager
+def _allow_stripe_api_passthru() -> Iterator[None]:  # nocoverage
+    """Zulip's test harness blocks outgoing HTTP by default; allow the
+    Stripe API through for the regen-time calls that bypass the mock."""
+    with responses.RequestsMock() as request_mock:
+        request_mock.add_passthru("https://api.stripe.com")
+        yield
+
+
 class StripeTestCase(ZulipTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
+        # Per-test counter so each ``send_stripe_webhook_events`` run
+        # writes its canonical fixture at a predictable ``Event.list``
+        # call count (run 1 at .1, run 2 at .2, ...).
+        self._stripe_polling_runs = 0
         realm = get_realm("zulip")
 
         # Explicitly limit our active users to 6 regular users,
@@ -437,8 +639,9 @@ class StripeTestCase(ZulipTestCase):
         self.assertEqual(get_latest_seat_count(realm), 6)
         self.seat_count = 6
         self.signed_seat_count, self.salt = sign_string(str(self.seat_count))
-        # Choosing dates with corresponding timestamps below 1500000000 so that they are
-        # not caught by our timestamp normalization regex in normalize_fixture_data
+
+        # Test dates are deliberately set in 2012 so their Unix timestamps
+        # stay below 1.5e9; see FIXTURE_NORMALIZE_REAL_TIMESTAMP_RE.
         self.now = datetime(2012, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
         self.next_month = datetime(2012, 2, 2, 3, 4, 5, tzinfo=timezone.utc)
         self.next_year = datetime(2013, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -561,47 +764,135 @@ class StripeTestCase(ZulipTestCase):
             "api_version": STRIPE_API_VERSION,
         }
 
-        response = self.client_post(
-            "/stripe/webhook/", event_payload, content_type="application/json"
-        )
-        assert response.status_code == 200
+        self._post_webhook_event(event_payload, event_label="checkout.session.completed")
 
     def send_stripe_webhook_event(self, event: stripe.Event) -> None:
-        response = self.client_post(
-            "/stripe/webhook/", event.to_dict(for_json=True), content_type="application/json"
+        self._post_webhook_event(event.to_dict(for_json=True), event_label=event.type)
+
+    def _post_webhook_event(self, payload: dict[str, Any], event_label: str) -> None:
+        response = self.client_post("/stripe/webhook/", payload, content_type="application/json")
+        assert response.status_code == 200, (
+            f"/stripe/webhook/ returned {response.status_code} for {event_label} "
+            f"event {payload.get('id')!r}: {response.content.decode(errors='replace')!r}"
         )
-        assert response.status_code == 200
 
-    def send_stripe_webhook_events(
-        self, most_recent_event: stripe.Event, must_have_event: str | None = None
+    def pin_event_cursor(self) -> str:
+        """Return the id of Stripe's most-recent event, anchoring the
+        next ``send_stripe_webhook_events`` poll.
+
+        In regen this hits the real ``Event.list``; in replay the
+        returned id is inert because the mocked ``Event.list`` ignores
+        ``ending_before``."""
+        if not settings.GENERATE_STRIPE_FIXTURES:
+            return "evt_normalized_cursor_lookup"
+        with _allow_stripe_api_passthru():  # nocoverage
+            [event] = _REAL_STRIPE_EVENT_LIST(limit=1)
+            return event.id
+
+    def send_stripe_webhook_events(self, cursor: str, must_have_event: str | None = None) -> None:
+        # Stripe's ``Event.list`` is eventually consistent: a freshly-created
+        # event may not appear under an ``ending_before=cursor`` query right
+        # away.  Pin the cursor and dedupe locally so late arrivals still
+        # surface on a subsequent poll.  Regen and replay need different
+        # termination strategies.
+        assert must_have_event is None or must_have_event in HANDLED_STRIPE_EVENT_TYPES, (
+            f"Test waits on {must_have_event}, which is not in HANDLED_STRIPE_EVENT_TYPES"
+        )
+        if settings.GENERATE_STRIPE_FIXTURES:
+            self._poll_stripe_events_for_regen(cursor, must_have_event)  # nocoverage
+        else:
+            self._replay_stripe_events_from_fixtures(cursor, must_have_event)
+
+    def _poll_stripe_events_for_regen(
+        self, cursor: str, must_have_event: str | None
     ) -> None:  # nocoverage
-        # Stripe can delay events showing up in the Event list, so we
-        # keep looking until we find the must_have_event.
+        # Bypass the ``Event.list`` mock during polling: we don't want a
+        # fixture per HTTP call (the grace-period loop produces many
+        # near-identical ones that just churn between regens).  Instead
+        # we accumulate the union of events seen across the run and
+        # write one canonical fixture at the end.  Stripe's
+        # ``ending_before=cursor`` already excludes events older than
+        # the pin, and ``normalize_fixture_data`` drops prior-test
+        # events that leak through.
+        deadline_seconds = 60.0
+        grace_period_seconds = 3.0
+        poll_interval_seconds = 0.2
+
         found_must_have_event = must_have_event is None
-        num_of_attempts_to_look_for_must_have_event = 10
+        hard_deadline = monotonic() + deadline_seconds
+        last_progress = monotonic()
+        seen_event_ids: set[str] = set()
+        events_in_order: list[stripe.Event] = []
         while True:
-            events_old_to_new = list(
-                reversed(stripe.Event.list(ending_before=most_recent_event.id))
-            )
+            if monotonic() >= hard_deadline:
+                if not found_must_have_event:
+                    raise AssertionError(
+                        f"Did not find expected event {must_have_event} within {deadline_seconds}s"
+                    )
+                break
+            if found_must_have_event and monotonic() - last_progress >= grace_period_seconds:
+                break
 
-            if len(events_old_to_new) == 0:
-                if found_must_have_event:
-                    break
-                else:
-                    num_of_attempts_to_look_for_must_have_event -= 1
-                    if num_of_attempts_to_look_for_must_have_event == 0:
-                        raise AssertionError(
-                            f"Did not find expected event {must_have_event} after looking for it multiple times"
-                        )
-                    sleep(0.2)
-                    continue
+            with _allow_stripe_api_passthru():
+                events_old_to_new = [
+                    e
+                    for e in reversed(_REAL_STRIPE_EVENT_LIST(ending_before=cursor, limit=100))
+                    if e.type in HANDLED_STRIPE_EVENT_TYPES
+                ]
+            new_events = [e for e in events_old_to_new if e.id not in seen_event_ids]
 
-            for event in events_old_to_new:
+            if not new_events:
+                sleep(poll_interval_seconds)
+                continue
+
+            last_progress = monotonic()
+            for event in new_events:
+                seen_event_ids.add(event.id)
+                events_in_order.append(event)
                 if event.type == must_have_event:
                     found_must_have_event = True
-
                 self.send_stripe_webhook_event(event)
-            most_recent_event = events_old_to_new[-1]
+
+        self._write_polling_run_fixtures(events_in_order)
+
+    def _write_polling_run_fixtures(self, events: list[stripe.Event]) -> None:  # nocoverage
+        """Persist the union of events for replay.  See
+        ``_poll_stripe_events_for_regen`` for why we bypass the per-call
+        mock."""
+        self._stripe_polling_runs += 1
+        path = stripe_fixture_path(
+            self._testMethodName, "stripe.Event.list", self._stripe_polling_runs
+        )
+        with open(path, "w") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "data": [json.loads(str(e)) for e in events],
+                        "has_more": False,
+                        "object": "list",
+                        "url": "/v1/events",
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+
+    def _replay_stripe_events_from_fixtures(self, cursor: str, must_have_event: str | None) -> None:
+        # One ``Event.list`` call returns the next recorded canonical
+        # fixture; we deliver every event in it.  The mock ignores
+        # ``ending_before`` and ``limit``.  No unstable-event filter
+        # here -- the fixture was already filtered during regen.
+        # Don't reverse: the fixture's ``data`` array is in dispatch
+        # order (the order ``_poll_stripe_events_for_regen`` accumulated
+        # events), not Stripe's newest-first API convention.
+        events = list(stripe.Event.list(ending_before=cursor, limit=100))
+        for event in events:
+            self.send_stripe_webhook_event(event)
+        if must_have_event is not None:
+            assert any(e.type == must_have_event for e in events), (
+                f"Replay fixture missing expected event {must_have_event}"
+            )
 
     def add_card_to_customer_for_upgrade(self, charge_succeeds: bool = True) -> None:
         start_session_json_response = self.client_billing_post(
@@ -684,9 +975,9 @@ class StripeTestCase(ZulipTestCase):
             params.pop(key, None)
 
         if talk_to_stripe:
-            # Store the event after which we pay the invoice so that we can
-            # process all the events from this event to the latest.
-            [last_event] = iter(stripe.Event.list(limit=1))
+            # Anchor a cursor here so we can replay all subsequent events
+            # (from the upgrade flow and the invoice paid webhook).
+            cursor = self.pin_event_cursor()
 
         existing_customer = self.billing_session.customer_plan_exists()
         upgrade_json_response = self.client_billing_post("/billing/upgrade", params)
@@ -730,7 +1021,7 @@ class StripeTestCase(ZulipTestCase):
             stripe.Invoice.pay(last_sent_invoice.stripe_invoice_id, paid_out_of_band=True)
 
         self.send_stripe_webhook_events(
-            last_event,
+            cursor,
             must_have_event="invoice.paid" if invoice else None,
         )
         return upgrade_json_response
@@ -1144,7 +1435,7 @@ class StripeTest(StripeTestCase):
         ]:
             self.assert_in_response(substring, response)
 
-    @mock_stripe(tested_timestamp_fields=["created"])
+    @mock_stripe()
     def test_upgrade_by_card(self, *mocks: Mock) -> None:
         user = self.example_user("hamlet")
         self.login_user(user)
@@ -1280,7 +1571,7 @@ class StripeTest(StripeTestCase):
             response,
         )
 
-    @mock_stripe(tested_timestamp_fields=["created"])
+    @mock_stripe()
     def test_card_attached_to_customer_but_payment_fails(self, *mocks: Mock) -> None:
         user = self.example_user("hamlet")
         self.login_user(user)
@@ -1293,7 +1584,7 @@ class StripeTest(StripeTestCase):
         # use these cards for automatic payments.
         # TODO: Add a test case for it here.
 
-    @mock_stripe(tested_timestamp_fields=["created"])
+    @mock_stripe()
     def test_upgrade_by_invoice(self, *mocks: Mock) -> None:
         user = self.example_user("hamlet")
         self.login_user(user)
@@ -1404,7 +1695,7 @@ class StripeTest(StripeTestCase):
         ]:
             self.assert_in_response(substring, response)
 
-    @mock_stripe(tested_timestamp_fields=["created"])
+    @mock_stripe()
     def test_free_trial_upgrade_by_card(self, *mocks: Mock) -> None:
         user = self.example_user("hamlet")
         self.login_user(user)
@@ -1624,7 +1915,7 @@ class StripeTest(StripeTestCase):
         # Don't show price breakdown
         self.assert_not_in_success_response(["{self.seat_count} x"], response)
 
-    @mock_stripe(tested_timestamp_fields=["created"])
+    @mock_stripe()
     def test_free_trial_upgrade_by_invoice(self, *mocks: Mock) -> None:
         user = self.example_user("hamlet")
         self.login_user(user)
@@ -1750,7 +2041,7 @@ class StripeTest(StripeTestCase):
             self.assertEqual(customer_plan.status, CustomerPlan.FREE_TRIAL)
             self.assertEqual(customer_plan.next_invoice_date, free_trial_end_date)
 
-            [last_event] = iter(stripe.Event.list(limit=1))
+            cursor = self.pin_event_cursor()
             last_renewal_ledger = (
                 LicenseLedger.objects.filter(plan=plan, is_renewal=True).order_by("-id").first()
             )
@@ -1763,7 +2054,7 @@ class StripeTest(StripeTestCase):
             # Customer pays the invoice
             assert invoice.id is not None
             stripe.Invoice.pay(invoice.id, paid_out_of_band=True)
-            self.send_stripe_webhook_events(last_event, "invoice.paid")
+            self.send_stripe_webhook_events(cursor, "invoice.paid")
 
             with time_machine.travel(self.now, tick=False):
                 response = self.client_get("/billing/")
@@ -1818,7 +2109,7 @@ class StripeTest(StripeTestCase):
             billing_context.exception.error_description,
         )
 
-    @mock_stripe(tested_timestamp_fields=["created"])
+    @mock_stripe()
     def test_free_trial_upgrade_by_invoice_with_additional_users_after_payment(
         self, *mocks: Mock
     ) -> None:
@@ -1946,11 +2237,11 @@ class StripeTest(StripeTestCase):
             self.assertEqual(customer_plan.status, CustomerPlan.FREE_TRIAL)
             self.assertEqual(customer_plan.next_invoice_date, free_trial_end_date)
 
-            [last_event] = iter(stripe.Event.list(limit=1))
+            cursor = self.pin_event_cursor()
             # Customer pays the invoice
             assert invoice.id is not None
             stripe.Invoice.pay(invoice.id, paid_out_of_band=True)
-            self.send_stripe_webhook_events(last_event, "invoice.paid")
+            self.send_stripe_webhook_events(cursor, "invoice.paid")
 
             with time_machine.travel(self.now, tick=False):
                 response = self.client_get("/billing/")
@@ -2144,17 +2435,17 @@ class StripeTest(StripeTestCase):
             )
 
             # Customer decides to pay later
-            [last_event] = iter(stripe.Event.list(limit=1))
+            cursor = self.pin_event_cursor()
             assert invoice.id is not None
             stripe.Invoice.pay(invoice.id, paid_out_of_band=True)
-            self.send_stripe_webhook_events(last_event, "invoice.paid")
+            self.send_stripe_webhook_events(cursor, "invoice.paid")
 
             invoice_plans_as_needed(free_trial_end_date)
             CustomerPlan.objects.get(customer=customer, status=CustomerPlan.ACTIVE)
             realm.refresh_from_db()
             self.assertEqual(realm.plan_type, Realm.PLAN_TYPE_STANDARD)
 
-    @mock_stripe(tested_timestamp_fields=["created"])
+    @mock_stripe()
     def test_upgrade_by_card_with_outdated_seat_count(self, *mocks: Mock) -> None:
         hamlet = self.example_user("hamlet")
         self.login_user(hamlet)
@@ -2391,7 +2682,7 @@ class StripeTest(StripeTestCase):
 
         self.login_user(hamlet)
         self.add_card_to_customer_for_upgrade()
-        [stripe_event_before_upgrade] = iter(stripe.Event.list(limit=1))
+        cursor_before_upgrade = self.pin_event_cursor()
         hamlet_upgrade_page_response = self.client_get("/upgrade/")
         self.client_billing_post(
             "/billing/upgrade",
@@ -2430,7 +2721,7 @@ class StripeTest(StripeTestCase):
             )
 
         with self.assertLogs("corporate.stripe", "WARNING"):
-            self.send_stripe_webhook_events(stripe_event_before_upgrade)
+            self.send_stripe_webhook_events(cursor_before_upgrade)
 
         assert hamlet_invoice.id is not None
         self.assert_details_of_valid_invoice_payment_from_event_status_endpoint(
@@ -2549,7 +2840,7 @@ class StripeTest(StripeTestCase):
             },
         )
 
-    @mock_stripe(tested_timestamp_fields=["created"])
+    @mock_stripe()
     def test_upgrade_license_counts(self, *mocks: Mock) -> None:
         hamlet = self.example_user("hamlet")
         self.login_user(hamlet)
@@ -2648,7 +2939,7 @@ class StripeTest(StripeTestCase):
         customer.save()
         check_success(False, self.seat_count - 1, {"license_management": "manual"})
 
-    @mock_stripe(tested_timestamp_fields=["created"])
+    @mock_stripe()
     def test_upgrade_with_uncaught_exception(self, *mock_args: Any) -> None:
         hamlet = self.example_user("hamlet")
         self.login_user(hamlet)
@@ -2670,7 +2961,7 @@ class StripeTest(StripeTestCase):
             orjson.loads(response.content)["error_description"], "uncaught exception during upgrade"
         )
 
-    @mock_stripe(tested_timestamp_fields=["created"])
+    @mock_stripe()
     def test_invoice_payment_succeeded_event_with_uncaught_exception(self, *mock_args: Any) -> None:
         hamlet = self.example_user("hamlet")
         self.login_user(hamlet)
@@ -2962,7 +3253,7 @@ class StripeTest(StripeTestCase):
         response = self.client_get("/billing/")
         self.assertNotEqual("/sponsorship/", response["Location"])
 
-    @mock_stripe(tested_timestamp_fields=["created"])
+    @mock_stripe()
     def test_redirect_for_billing_page_downgrade_at_free_trial_end(self, *mocks: Mock) -> None:
         user = self.example_user("hamlet")
         self.login_user(user)
@@ -5179,6 +5470,25 @@ class StripeWebhookEndpointTest(ZulipTestCase):
                 content_type="application/json",
             )
             self.assertEqual(error_log.output, [f"ERROR:corporate.stripe:{expected_error_message}"])
+
+    def test_stripe_webhook_drops_unhandled_event_type(self) -> None:
+        # The polling loop in regen filters down to HANDLED_STRIPE_EVENT_TYPES,
+        # so saved fixtures never carry unhandled types -- but Stripe will
+        # still POST other types in production.  The view must 200 those
+        # without touching the DB.
+        unhandled_event_data = {
+            "id": "stripe_event_id",
+            "api_version": STRIPE_API_VERSION,
+            "type": "invoice.updated",
+            "data": {"object": {"object": "invoice", "id": "stripe_invoice_id"}},
+        }
+        result = self.client_post(
+            "/stripe/webhook/",
+            unhandled_event_data,
+            content_type="application/json",
+        )
+        self.assertEqual(result.status_code, 200)
+        self.assert_length(Event.objects.all(), 0)
 
     def test_stripe_webhook_for_session_completed_event(self) -> None:
         # We don't process sessions for which we don't have a `Session` entry.
@@ -7509,7 +7819,11 @@ class TestSupportBillingHelpers(StripeTestCase):
             plan_modification="upgrade_plan_tier",
             new_plan_tier=CustomerPlan.TIER_CLOUD_PLUS,
         )
-        success_message = billing_session.process_support_view_request(support_request)
+        # Freeze time so the prorated credit (computed inside
+        # ``change_plan_tier`` from ``timezone_now()``) doesn't drift
+        # between fixture regenerations.
+        with time_machine.travel(self.now, tick=False):
+            success_message = billing_session.process_support_view_request(support_request)
         self.assertEqual(success_message, "zulip upgraded to Zulip Cloud Plus")
         customer.refresh_from_db()
         new_plan = get_current_plan_by_customer(customer)
