@@ -195,6 +195,25 @@ function clear_message_divider(message_container: MessageContainer): void {
     message_container.date_divider_html = undefined;
 }
 
+function was_moved_from_another_channel(message: Message): boolean {
+    // A message's `historical` flag records whether the current user was
+    // subscribed to the channel the message was sent to.  For a message
+    // moved here from a different channel, that flag reflects the original
+    // channel and says nothing about the user's subscription history in
+    // this one, so the subscription-status divider logic must ignore it.
+    if (message.type !== "stream") {
+        return false;
+    }
+    // edit_history is stored newest-first, so the last stream move is the
+    // oldest; its `prev_stream` is the channel the message was originally
+    // sent to.  If the message was later moved back to that channel, its
+    // `historical` flag is meaningful here again.
+    const original_stream_id = message.edit_history?.findLast(
+        (entry) => entry.prev_stream !== undefined,
+    )?.prev_stream;
+    return original_stream_id !== undefined && original_stream_id !== message.stream_id;
+}
+
 function update_message_divider(opts: {
     prev_msg_container: MessageContainer | undefined;
     curr_msg_container: MessageContainer;
@@ -223,8 +242,16 @@ function get_message_divider_data(opts: {
     const display_year = opts.display_year;
     let want_subscription_status_divider = false;
 
-    if (prev_message) {
-        want_subscription_status_divider = prev_message?.historical !== curr_message.historical;
+    // Messages moved here from another channel carry a `historical` flag
+    // that reflects their original channel.  If either message was moved,
+    // at least one flag is meaningless here, so we suppress the divider
+    // rather than infer a subscription change from unreliable data.
+    if (
+        prev_message !== undefined &&
+        !was_moved_from_another_channel(prev_message) &&
+        !was_moved_from_another_channel(curr_message)
+    ) {
+        want_subscription_status_divider = prev_message.historical !== curr_message.historical;
     }
 
     if (!prev_message || same_day(curr_message, prev_message)) {
@@ -704,7 +731,15 @@ export class MessageListView {
         if (!this.list.data.filter.has_operator("channel")) {
             return undefined;
         }
-        if (last_message === undefined) {
+        // A message moved here from another channel carries a `historical`
+        // flag that reflects its original channel, so if either boundary
+        // message was moved it cannot tell us whether the user
+        // (un)subscribed; skip the bookend in that case.
+        if (
+            last_message === undefined ||
+            was_moved_from_another_channel(last_message) ||
+            was_moved_from_another_channel(first_message)
+        ) {
             return undefined;
         }
 
