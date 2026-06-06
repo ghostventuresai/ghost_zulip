@@ -640,6 +640,12 @@ def remove_subscriptions_backend(
         realm, people_to_unsub, streams, acting_user=user_profile
     )
 
+    if removed and unsubscribing_others:
+        send_user_unsubscribed_notifications(
+            acting_user=user_profile,
+            removed=removed,
+        )
+
     for subscriber, removed_stream in removed:
         result["removed"].append(removed_stream.name)
     for subscriber, not_subscribed_stream in not_subscribed:
@@ -665,6 +671,27 @@ def you_were_just_subscribed_message(
         )
     message += "\n\n"
     for channel_name in subscriptions:
+        message += f"* #**{channel_name}**\n"
+    return message
+
+
+def get_just_unsubscribed_message_content(
+    acting_user: UserProfile, recipient_user: UserProfile, channel_names: set[str]
+) -> str:
+    channels = sorted(channel_names)
+    if len(channels) == 1:
+        with override_language(recipient_user.default_language):
+            return _("{user_full_name} unsubscribed you from {channel_name}.").format(
+                user_full_name=silent_mention_syntax_for_user(acting_user),
+                channel_name=f"#**{channels[0]}**",
+            )
+
+    with override_language(recipient_user.default_language):
+        message = _("{user_full_name} unsubscribed you from the following channels:").format(
+            user_full_name=silent_mention_syntax_for_user(acting_user),
+        )
+    message += "\n\n"
+    for channel_name in channels:
         message += f"* #**{channel_name}**\n"
     return message
 
@@ -964,6 +991,49 @@ def add_subscriptions_backend(
     if not authorization_errors_fatal:
         result["unauthorized"] = [s.name for s in unauthorized_streams]
     return json_success(request, data=result)
+
+
+def send_user_unsubscribed_notifications(
+    acting_user: UserProfile,
+    removed: list[tuple[UserProfile, Stream]],
+) -> None:
+    channels_by_user: dict[int, set[str]] = defaultdict(set)
+    user_by_id: dict[int, UserProfile] = {}
+    for user, channel in removed:
+        if user.id == acting_user.id:
+            continue
+        if user.is_bot:
+            continue
+        channels_by_user[user.id].add(channel.name)
+        user_by_id[user.id] = user
+
+    if not channels_by_user:
+        return
+
+    if len(channels_by_user) > settings.MAX_BULK_NEW_SUBSCRIPTION_MESSAGES:
+        return
+
+    sender = get_system_bot(settings.NOTIFICATION_BOT, acting_user.realm_id)
+    mention_backend = MentionBackend(acting_user.realm_id)
+    notifications = []
+    for user_id, channel_names in channels_by_user.items():
+        recipient_user = user_by_id[user_id]
+        msg = get_just_unsubscribed_message_content(
+            acting_user=acting_user,
+            recipient_user=recipient_user,
+            channel_names=channel_names,
+        )
+        notifications.append(
+            internal_prep_private_message(
+                sender=sender,
+                recipient_user=recipient_user,
+                content=msg,
+                mention_backend=mention_backend,
+                acting_user=acting_user,
+            )
+        )
+
+    do_send_messages(notifications)
 
 
 def send_user_subscribed_and_new_channel_notifications(
