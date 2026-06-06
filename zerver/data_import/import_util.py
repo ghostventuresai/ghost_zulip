@@ -574,6 +574,7 @@ class AttachmentRecordData:
     file_name: str
     id: int
     is_realm_public: bool
+    is_web_public: bool
     messages: list[int]
     owner: int
     path_id: str
@@ -582,13 +583,19 @@ class AttachmentRecordData:
     size: int
 
 
+@dataclass
+class ScrubbedRecords:
+    zerver_attachments: list[AttachmentRecordData]
+    upload_records: list[UploadRecordData]
+
+
 def build_attachment(
     realm_id: int,
     message_ids: set[int],
     user_id: int,
     fileinfo: ZerverFieldsT,
     s3_path: str,
-    zerver_attachment: list[ZerverFieldsT],
+    zerver_attachment: list[AttachmentRecordData],
 ) -> None:
     """
     This function should be passed a 'fileinfo' dictionary, which contains
@@ -611,7 +618,7 @@ def build_attachment(
     attachment_dict["messages"] = list(message_ids)
     attachment_dict["realm"] = realm_id
 
-    zerver_attachment.append(attachment_dict)
+    zerver_attachment.append(AttachmentRecordData(**attachment_dict))
 
 
 def get_avatar(avatar_dir: str, size_url_suffix: str, avatar_upload_item: list[str]) -> None:
@@ -997,3 +1004,26 @@ class ImportedBotEmail:
 
         cls.assigned_email[bot_id] = email
         return email
+
+
+def scrub_missing_upload_records_after_download(
+    output_dir: str,
+    zerver_attachments: list[AttachmentRecordData],
+    upload_records: list[UploadRecordData],
+) -> ScrubbedRecords:
+    """
+    This filters out any orphaned records in zerver_attachment and upload_record
+    due to failed parallel download.
+    """
+    return ScrubbedRecords(
+        zerver_attachments=[
+            attachment_record
+            for attachment_record in zerver_attachments
+            if os.path.isfile(os.path.join(output_dir, "uploads", attachment_record.path_id))
+        ],
+        upload_records=[
+            upload_record
+            for upload_record in upload_records
+            if os.path.isfile(os.path.join(output_dir, "uploads", upload_record.path))
+        ],
+    )
